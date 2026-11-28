@@ -1,5 +1,5 @@
 const config = require('../config');
-const { getMtfState, setMtfState, recordSignal } = require('../db');
+const { getMtfState, setMtfState } = require('../db');
 const { evaluateMtfAlignment } = require('./mtfAlignment');
 const { sma } = require('./ma');
 const { macdSeries, macdHistogram } = require('./macd');
@@ -12,6 +12,26 @@ const {
 } = require('./liquidityGuard');
 
 const lastMtfSnapshots = new Map();
+const EXTERNAL_LOOKUP_TIMEOUT_MS = Number(
+  config.EXTERNAL_LOOKUP_TIMEOUT_MS || 1200
+);
+
+function withTimeout(promise, timeoutMs, fallbackValue) {
+  if (!timeoutMs || timeoutMs <= 0) return promise;
+
+  let timer = null;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(fallbackValue), timeoutMs);
+    timer.unref?.();
+  });
+
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallbackValue),
+    timeoutPromise
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 function getCurrentPrice(ticker, latestDailyCandle) {
   const tickerPrice = Number(ticker?.lastPrice || ticker?.last || 0);
@@ -32,10 +52,12 @@ function detectStrictBullishDailyFlip(daily = []) {
   const prev = histogram[histogram.length - 2];
   const curr = histogram[histogram.length - 1];
 
-  return Number.isFinite(prev) &&
+  return (
+    Number.isFinite(prev) &&
     Number.isFinite(curr) &&
     prev < 0 &&
-    curr > 0;
+    curr > 0
+  );
 }
 
 function evaluateDailyRootCriteria(daily = [], ticker = {}) {
@@ -63,7 +85,8 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
     '1D open-candle histogram flipped positive after prior closed candle was negative';
 
   if (openAndPriceAboveMa7 && positiveFlip) {
-    reason = '1D open and current price above 7MA with positive hist flip';
+    reason =
+      '1D open and current price above 7MA with positive hist flip';
   } else if (openAndPriceAboveMa7) {
     reason = '1D open and current price above 7MA';
   }
@@ -172,40 +195,39 @@ async function evaluateSignal(
     activeOpenPrices: { ...mtf.activeOpenPrices }
   });
 
+  const [equityResult, tvResult, previousState] = await Promise.all([
+    withTimeout(getAccountEquity(), EXTERNAL_LOOKUP_TIMEOUT_MS, null),
+    withTimeout(getTradingViewRating(symbol), EXTERNAL_LOOKUP_TIMEOUT_MS, {
+      available: false,
+      score: null,
+      percent: null,
+      label: 'N/A'
+    }),
+    withTimeout(getMtfState(symbol, 'D'), EXTERNAL_LOOKUP_TIMEOUT_MS, null)
+  ]);
+
   let liquidity = {
     valid: false,
     reason: 'Live account equity unavailable'
   };
 
-  try {
-    const { totalEquityUsd } = await getAccountEquity();
+  const totalEquityUsd = Number(equityResult?.totalEquityUsd);
+  if (Number.isFinite(totalEquityUsd) && totalEquityUsd > 0) {
+    const targetPositionUsd =
+      (totalEquityUsd * liquidityConfig.riskPercentage) /
+      liquidityConfig.stopLossPercentage;
 
-    if (Number.isFinite(totalEquityUsd) && totalEquityUsd > 0) {
-      const targetPositionUsd =
-        (totalEquityUsd * liquidityConfig.riskPercentage) /
-        liquidityConfig.stopLossPercentage;
-
-      liquidity = checkLiquidity(
-        {
-          symbol,
-          lastPrice: currentPrice,
-          volume24hUsd: Number(
-            ticker?.volume24hUsd ||
-            ticker?.turnover24h ||
-            0
-          ),
-          spreadPct: Number(ticker?.spreadPct || 0),
-          topOfBookDepthUsd: Number(
-            ticker?.topOfBookDepthUsd ||
-            0
-          )
-        },
-        targetPositionUsd
-      );
-    }
-  } catch (error) {
-    console.warn(
-      `[signalManager] Equity/liquidity check skipped for ${symbol}: ${error.message}`
+    liquidity = checkLiquidity(
+      {
+        symbol,
+        lastPrice: currentPrice,
+        volume24hUsd: Number(
+          ticker?.volume24hUsd || ticker?.turnover24h || 0
+        ),
+        spreadPct: Number(ticker?.spreadPct || 0),
+        topOfBookDepthUsd: Number(ticker?.topOfBookDepthUsd || 0)
+      },
+      targetPositionUsd
     );
   }
 
@@ -218,39 +240,24 @@ async function evaluateSignal(
     priceBelow14Ma: false
   });
 
-  let tvRating = {
+  const tvRating = tvResult || {
     available: false,
     score: null,
     percent: null,
     label: 'N/A'
   };
 
-  try {
-    tvRating = await getTradingViewRating(symbol);
-  } catch (error) {
-    console.warn(
-      `[signalManager] TradingView rating lookup skipped for ${symbol}: ${error.message}`
-    );
-  }
-
   const numericTvScore = Number(tvRating?.score);
   const numericTvPercent = Number(tvRating?.percent);
   const tvAvailable =
-    tvRating?.available === true &&
-    Number.isFinite(numericTvScore);
-
-  const previousState = await getMtfState(symbol, 'D');
+    tvRating?.available === true && Number.isFinite(numericTvScore);
 
   const decision =
     mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
 
-  // Sub-MTF candle information only; do not fall back to 1D candle fields.
-  const latestFlippedTf =
-    mtf.latestFlippedBullishTimeframe || null;
-  const latestFlipTime =
-    mtf.latestFlipCandleTime || null;
-  const latestFlipOpenPrice =
-    mtf.latestFlipOpenPrice || null;
+  const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
+  const latestFlipTime = mtf.latestFlipCandleTime || null;
+  const latestFlipOpenPrice = mtf.latestFlipOpenPrice || null;
 
   const signal = {
     symbol,
@@ -273,8 +280,7 @@ async function evaluateSignal(
       tvAvailable && Number.isFinite(numericTvPercent)
         ? numericTvPercent
         : null,
-    tvScoreLabel:
-      tvAvailable ? tvRating.label || 'unrated' : 'N/A',
+    tvScoreLabel: tvAvailable ? tvRating.label || 'unrated' : 'N/A',
     tvScoreAvailable: tvAvailable,
 
     mtfStatus: mtf.status,
@@ -297,14 +303,16 @@ async function evaluateSignal(
     liquidity,
 
     mtfTransition:
-      previousState?.state &&
-      previousState.state !== mtf.status
+      previousState?.state && previousState.state !== mtf.status
         ? `${previousState.state}->${mtf.status}`
         : 'stable'
   };
 
-  await setMtfState(symbol, 'D', mtf.status);
-  await recordSignal(signal);
+  void setMtfState(symbol, 'D', mtf.status).catch((err) => {
+    console.warn(
+      `[signalManager] Failed to persist MTF state for ${symbol}: ${err.message}`
+    );
+  });
 
   return signal;
 }
@@ -313,3 +321,4 @@ module.exports = {
   evaluateSignal,
   detectDailyRootSignal
 };
+```[cite: 6, 7]
