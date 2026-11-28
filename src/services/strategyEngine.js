@@ -708,7 +708,7 @@ function scheduleSymbolEvaluation(symbol, { fast = false } = {}) {
 }
 
 async function processSymbol(symbol) {
-  if (!startupReady || (batchScanRunning && !activeRoots.has(symbol))) {
+  if (!startupReady) {
     deferredSymbols.add(symbol);
     return;
   }
@@ -771,11 +771,28 @@ async function discoverSymbols() {
 async function seedHistoricalCandles(symbolList) {
   const requestedLimit = Number(config.SEED_KLINES_LIMIT || 120);
   const limit = Math.max(27, Math.min(200, requestedLimit));
-  const concurrency = Math.max(1, Number(config.SEED_CONCURRENCY || 1));
+  const concurrency = Math.max(1, Number(config.SEED_CONCURRENCY || 8));
+
+  // Seed daily candles first so 1D root discovery can start right away.
+  await mapWithConcurrency(symbolList, concurrency, async (symbol) => {
+    try {
+      const candles = await fetchKlines(symbol, 'D', limit);
+      if (Array.isArray(candles) && candles.length > 0) {
+        await saveKlines(symbol, 'D', candles);
+      }
+    } catch (error) {
+      console.error(
+        `History seed failed for ${symbol} D:`,
+        error.message
+      );
+    }
+  });
+
+  const intradayTimeframes = TIMEFRAMES.filter((tf) => tf !== 'D');
 
   await mapWithConcurrency(symbolList, concurrency, async (symbol) => {
     await Promise.all(
-      TIMEFRAMES.map(async (timeframe) => {
+      intradayTimeframes.map(async (timeframe) => {
         try {
           const candles = await fetchKlines(symbol, timeframe, limit);
           if (Array.isArray(candles) && candles.length > 0) {
@@ -1211,10 +1228,12 @@ async function bootstrapStrategy() {
   await replayBufferedKlines();
   await waitForWebSocketSnapshots(config.WS_INITIAL_SCAN_TIMEOUT);
 
+  // Ready for live WS signals as soon as history and buffered klines are loaded.
+  startupReady = true;
+  void drainDeferredSymbols();
+
   await performDailyCleanup();
   await runInitialScan(symbolList);
-
-  startupReady = true;
   await drainDeferredSymbols();
 
   const cleanupInterval = Number(
@@ -1242,4 +1261,3 @@ module.exports = {
   syncOpenTradesFromMarket,
   runBoundaryScan
 };
-```[cite: 4, 5, 6, 7, 8]
