@@ -321,4 +321,3 @@ module.exports = {
   evaluateSignal,
   detectDailyRootSignal
 };
-```[cite: 6, 7]
