@@ -108,6 +108,7 @@ const bufferedKlines = new Map();
 const tradeCandidates = new Map();
 const activeRoots = new Map();
 const evaluatingSymbols = new Set();
+const pendingReevalSymbols = new Set();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -234,11 +235,6 @@ async function getDailyRoot(symbol) {
   };
 }
 
-/*
- * Restore roots already recorded for the currently stored daily candle.
- * This only restores monitoring state; it does not determine which symbols
- * are scanned for current 1D criteria.
- */
 async function getPersistedRootsForCurrentDailyCandles(symbolList) {
   if (!Array.isArray(symbolList) || symbolList.length === 0) {
     return new Map();
@@ -483,6 +479,7 @@ async function evaluateSymbol(
   } = {}
 ) {
   if (evaluatingSymbols.has(symbol)) {
+    pendingReevalSymbols.add(symbol);
     return null;
   }
 
@@ -612,6 +609,11 @@ async function evaluateSymbol(
     };
   } finally {
     evaluatingSymbols.delete(symbol);
+
+    if (pendingReevalSymbols.has(symbol)) {
+      pendingReevalSymbols.delete(symbol);
+      scheduleSymbolEvaluation(symbol, { fast: true });
+    }
   }
 }
 
@@ -727,10 +729,6 @@ function handleMarketUpdate(symbol) {
   scheduleSymbolEvaluation(symbol, { fast: true });
 }
 
-/*
- * fetchAllSymbols() already provides the Bybit active linear USDT perpetual
- * universe. Do not apply a second symbol filter here.
- */
 async function discoverSymbols() {
   const instruments = await fetchAllSymbols();
 
@@ -773,7 +771,6 @@ async function seedHistoricalCandles(symbolList) {
   const limit = Math.max(27, Math.min(200, requestedLimit));
   const concurrency = Math.max(1, Number(config.SEED_CONCURRENCY || 8));
 
-  // Seed daily candles first so 1D root discovery can start right away.
   await mapWithConcurrency(symbolList, concurrency, async (symbol) => {
     try {
       const candles = await fetchKlines(symbol, 'D', limit);
@@ -906,14 +903,6 @@ async function sendRootSummary(roots, scanType) {
   return unseenRoots;
 }
 
-/*
- * Check every discovered symbol for the current 1D root criteria:
- * - positiveFlip, OR
- * - openAndPriceAboveMa7.
- *
- * Persisted/in-memory roots are also returned for MTF monitoring, but only
- * current criteria matches are marked currentCriteriaMatched for summaries.
- */
 async function collectCurrentRoots(symbolList) {
   const roots = [];
   let checked = 0;
@@ -1228,7 +1217,6 @@ async function bootstrapStrategy() {
   await replayBufferedKlines();
   await waitForWebSocketSnapshots(config.WS_INITIAL_SCAN_TIMEOUT);
 
-  // Ready for live WS signals as soon as history and buffered klines are loaded.
   startupReady = true;
   void drainDeferredSymbols();
 
