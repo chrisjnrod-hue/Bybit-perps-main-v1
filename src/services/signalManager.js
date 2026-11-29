@@ -12,21 +12,57 @@ const {
 } = require('./liquidityGuard');
 
 const lastMtfSnapshots = new Map();
-const EXTERNAL_LOOKUP_TIMEOUT_MS = Number(
-  config.EXTERNAL_LOOKUP_TIMEOUT_MS || 1200
+const EQUITY_LOOKUP_TIMEOUT_MS = Math.max(
+  1500,
+  Number(config.EQUITY_LOOKUP_TIMEOUT_MS || config.BYBIT_REST_TIMEOUT_MS || 7000)
+);
+const TV_LOOKUP_TIMEOUT_MS = Math.max(
+  1500,
+  Number(config.TRADINGVIEW_RATING_TIMEOUT_MS || 5000)
+);
+const STATE_LOOKUP_TIMEOUT_MS = Math.max(
+  1500,
+  Number(config.STATE_LOOKUP_TIMEOUT_MS || 3000)
 );
 
-function withTimeout(promise, timeoutMs, fallbackValue) {
-  if (!timeoutMs || timeoutMs <= 0) return promise;
+function withTimeout(promise, timeoutMs, fallbackValue, label = 'lookup') {
+  if (!timeoutMs || timeoutMs <= 0) {
+    return Promise.resolve(promise).catch((err) => {
+      console.warn(`[signalManager] ${label} failed: ${err.message}`);
+      return fallbackValue;
+    });
+  }
 
   let timer = null;
+  let settled = false;
+
   const timeoutPromise = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(fallbackValue), timeoutMs);
+    timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        console.warn(`[signalManager] ${label} timed out after ${timeoutMs}ms`);
+        resolve(fallbackValue);
+      }
+    }, timeoutMs);
     timer.unref?.();
   });
 
   return Promise.race([
-    Promise.resolve(promise).catch(() => fallbackValue),
+    Promise.resolve(promise)
+      .then((value) => {
+        if (!settled) {
+          settled = true;
+          return value;
+        }
+        return fallbackValue;
+      })
+      .catch((err) => {
+        if (!settled) {
+          settled = true;
+          console.warn(`[signalManager] ${label} failed: ${err.message}`);
+        }
+        return fallbackValue;
+      }),
     timeoutPromise
   ]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -195,15 +231,32 @@ async function evaluateSignal(
     activeOpenPrices: { ...mtf.activeOpenPrices }
   });
 
+  const fallbackTvRating = {
+    available: false,
+    score: null,
+    percent: null,
+    label: 'N/A'
+  };
+
   const [equityResult, tvResult, previousState] = await Promise.all([
-    withTimeout(getAccountEquity(), EXTERNAL_LOOKUP_TIMEOUT_MS, null),
-    withTimeout(getTradingViewRating(symbol), EXTERNAL_LOOKUP_TIMEOUT_MS, {
-      available: false,
-      score: null,
-      percent: null,
-      label: 'N/A'
-    }),
-    withTimeout(getMtfState(symbol, 'D'), EXTERNAL_LOOKUP_TIMEOUT_MS, null)
+    withTimeout(
+      getAccountEquity(),
+      EQUITY_LOOKUP_TIMEOUT_MS,
+      null,
+      `getAccountEquity:${symbol}`
+    ),
+    withTimeout(
+      getTradingViewRating(symbol),
+      TV_LOOKUP_TIMEOUT_MS,
+      fallbackTvRating,
+      `getTradingViewRating:${symbol}`
+    ),
+    withTimeout(
+      getMtfState(symbol, 'D'),
+      STATE_LOOKUP_TIMEOUT_MS,
+      null,
+      `getMtfState:${symbol}`
+    )
   ]);
 
   let liquidity = {
@@ -240,12 +293,7 @@ async function evaluateSignal(
     priceBelow14Ma: false
   });
 
-  const tvRating = tvResult || {
-    available: false,
-    score: null,
-    percent: null,
-    label: 'N/A'
-  };
+  const tvRating = tvResult || fallbackTvRating;
 
   const numericTvScore = Number(tvRating?.score);
   const numericTvPercent = Number(tvRating?.percent);
@@ -321,3 +369,10 @@ module.exports = {
   evaluateSignal,
   detectDailyRootSignal
 };
+```[cite: 12, 14]
+
+<ElicitationsGroup message="If TV score still shows unavailable after updating signalManager.js:">
+  <Elicitation label="Still timing out" query="TV score still shows unavailable with timeout warnings in the logs. What should I check in tradingviewRating.js?"/>
+  <Elicitation label="No timeout warnings" query="TV score still shows unavailable and there are no timeout warnings in the logs. What else could cause it?"/>
+  <Elicitation label="Share tradingviewRating.js" query="I can share tradingviewRating.js to check how it returns score and available fields."/>
+</ElicitationsGroup>
