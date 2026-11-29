@@ -65,7 +65,7 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
   const flippedBullish = [];
   const flipCandleTimes = {};
   const flipOpenPrices = {};
-  const openedAtCurrentCandle = new Set();
+  const newlyBullishTfs = new Set();
 
   for (const timeframe of REQUIRED_MTF_TFS) {
     const candles = Array.isArray(candlesByTf[timeframe])
@@ -90,15 +90,8 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     const lastCandleTime = getLastCandleTime(candles);
     const activeOpenPrice = getLastCandleOpen(candles);
 
-    const prevCandleTime =
-      previousSnapshot?.candleTimes?.[timeframe] ?? null;
     const prevDirection =
       previousSnapshot?.values?.[timeframe] ?? null;
-
-    const isNewCandleOpen =
-      lastCandleTime !== null &&
-      prevCandleTime !== null &&
-      lastCandleTime !== prevCandleTime;
 
     values[timeframe] = currentDirection;
     previousValues[timeframe] = previousDirection;
@@ -107,20 +100,19 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     candleTimes[timeframe] = lastCandleTime;
     activeOpenPrices[timeframe] = activeOpenPrice;
 
-    // Strict flip from a negative prior closed candle to a positive current open,
-    // occurring on a newly opened candle and not already bullish in the prior snapshot.
+    // Strict flip from a negative prior closed candle to a positive current open
+    // on a timeframe that was not already bullish in the prior snapshot.
     const strictOpenFlip =
       currentDirection === 'bullish' &&
       previousHistogram !== null &&
       previousHistogram < 0 &&
       currentHistogram !== null &&
       currentHistogram > 0 &&
-      isNewCandleOpen &&
       prevDirection !== 'bullish';
 
     if (strictOpenFlip) {
       flippedBullish.push(timeframe);
-      openedAtCurrentCandle.add(timeframe);
+      newlyBullishTfs.add(timeframe);
       flipCandleTimes[timeframe] = lastCandleTime;
       flipOpenPrices[timeframe] = activeOpenPrice;
     }
@@ -151,16 +143,16 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     status = 'neutral';
   }
 
-  // Only timeframes that just flipped bullish at a new candle open and are
-  // currently bullish can complete full MTF alignment.
+  // Only timeframes that transitioned into bullish on this evaluation and are
+  // currently bullish can count as completing full MTF alignment.
   const completingFlips = flippedBullish.filter(
     (timeframe) =>
       values[timeframe] === 'bullish' &&
-      openedAtCurrentCandle.has(timeframe)
+      newlyBullishTfs.has(timeframe)
   );
 
-  // If multiple TFs just opened and flipped on this tick, pick the one that
-  // became bullish last (highest TF_ORDER / latest candleTime).
+  // Pick the completing timeframe with the latest candle timestamp, breaking ties
+  // by timeframe order so the last timeframe completing alignment wins.
   const latestFlippedBullish =
     aligned && !wasPreviouslyAligned
       ? completingFlips
@@ -216,3 +208,14 @@ module.exports = {
   evaluateMtfAlignment,
   REQUIRED_MTF_TFS
 };
+```[cite: 10, 14, 17]
+
+### How to Verify
+* Run a flip test or watch live signal logs when the final timeframe (`5`, `15`, `60`, or `240`) turns bullish while the other three are already bullish: confirm `mtfAlignmentFlip === true` and `latestFlippedBullishTimeframe` equals that completing timeframe[cite: 17].
+* Confirm that once all four timeframes are aligned (`wasPreviouslyAligned === true`), subsequent ticks on positive candles do not fire `alignmentFlip` again[cite: 17].
+
+<ElicitationsGroup message="What would you like to check next?">
+  <Elicitation label="Patch strategyEngine.js" query="Please give me the updated strategyEngine.js with pendingReevalSymbols re-queuing."/>
+  <Elicitation label="Inspect macd.js EMA" query="Check macd.js to see if slicing candles for previousHistogram affects EMA accuracy."/>
+  <Elicitation label="Check TV score logs" query="Let's check why TV score still shows unavailable in signal per block."/>
+</ElicitationsGroup>
