@@ -369,10 +369,3 @@ module.exports = {
   evaluateSignal,
   detectDailyRootSignal
 };
-```[cite: 12, 14]
-
-<ElicitationsGroup message="If TV score still shows unavailable after updating signalManager.js:">
-  <Elicitation label="Still timing out" query="TV score still shows unavailable with timeout warnings in the logs. What should I check in tradingviewRating.js?"/>
-  <Elicitation label="No timeout warnings" query="TV score still shows unavailable and there are no timeout warnings in the logs. What else could cause it?"/>
-  <Elicitation label="Share tradingviewRating.js" query="I can share tradingviewRating.js to check how it returns score and available fields."/>
-</ElicitationsGroup>
