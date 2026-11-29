@@ -81,6 +81,10 @@ const FAST_TRADE_WINDOW_MS = Math.max(
       Math.min(TRADE_RANKING_WINDOW_MS, 150)
   )
 );
+const ALIGNMENT_FLUSH_WINDOW_MS = Math.max(
+  50,
+  Number(config.ALIGNMENT_FLUSH_WINDOW_MS || FAST_TRADE_WINDOW_MS + 50)
+);
 const BOUNDARY_SETTLE_BUFFER_MS = 1500;
 const ROOT_SCAN_CONCURRENCY = Math.max(
   1,
@@ -99,6 +103,8 @@ let boundaryScanRunning = false;
 let cleanupRunning = false;
 let lastCleanupAt = 0;
 let tradeQueueTimer = null;
+let alignmentQueueTimer = null;
+let dispatchFlushChain = Promise.resolve();
 
 const symbols = new Set();
 const marketDataCache = new Map();
@@ -106,6 +112,7 @@ const pendingEvaluations = new Map();
 const deferredSymbols = new Set();
 const bufferedKlines = new Map();
 const tradeCandidates = new Map();
+const pendingAlignmentAlerts = new Map();
 const activeRoots = new Map();
 const evaluatingSymbols = new Set();
 const pendingReevalSymbols = new Set();
@@ -151,6 +158,29 @@ function hasLiveAccountConfig() {
       String(config.BYBIT_API_KEY).trim() &&
       String(config.BYBIT_API_SECRET).trim()
   );
+}
+
+function isLiveTradingEnabled() {
+  return config.ENABLE_OPEN_TRADES === true && hasLiveAccountConfig();
+}
+
+function isSimulatedTradeModeEnabled() {
+  if (typeof config.SIMULATED_TRADES_ENABLED === 'boolean') {
+    return config.SIMULATED_TRADES_ENABLED;
+  }
+
+  if (typeof config.SIMULATED_TRADES_ENABLED !== 'undefined') {
+    return String(config.SIMULATED_TRADES_ENABLED)
+      .trim()
+      .toLowerCase() === 'true';
+  }
+
+  // Default to simulated mode whenever live order execution is not active
+  return !isLiveTradingEnabled();
+}
+
+function canProcessTradeRecommendations() {
+  return isLiveTradingEnabled() || isSimulatedTradeModeEnabled();
 }
 
 function dailySignalKey(signal) {
@@ -279,10 +309,14 @@ async function getPersistedRootsForCurrentDailyCandles(symbolList) {
 }
 
 function alertData(signal, marketData) {
+  const simulated = !isLiveTradingEnabled();
+
   return {
     symbol: signal.symbol,
     time: new Date().toISOString(),
     decision: signal.decision,
+    mode: simulated ? 'simulated' : 'live',
+    simulated,
     reason: signal.reason,
     customScore: signal.customScore,
     customScoreLabel: signal.customScoreLabel,
@@ -301,7 +335,12 @@ function alertData(signal, marketData) {
     liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
     trailingStop: 'higher_lows or close below 14MA',
     takeProfit: `${Number(config.DEFAULT_TP_PERCENT || 3)}%`,
-    action: signal.decision === 'accept' ? 'open' : 'monitor'
+    action:
+      signal.decision === 'accept'
+        ? simulated
+          ? 'simulate'
+          : 'open'
+        : 'monitor'
   };
 }
 
@@ -327,44 +366,79 @@ function shouldEmitMtfAlignmentAlert(
   );
 }
 
-async function maybeSendAlignmentAlert(
+function scheduleOrderedDispatch(windowMs = FAST_TRADE_WINDOW_MS) {
+  if (batchScanRunning) return;
+
+  if (!tradeQueueTimer) {
+    tradeQueueTimer = setTimeout(() => {
+      tradeQueueTimer = null;
+      dispatchFlushChain = dispatchFlushChain
+        .then(() => flushOrderedAlerts())
+        .catch((err) => {
+          console.error(
+            '[strategyEngine] Ordered alert flush failed:',
+            err.message
+          );
+        });
+    }, Math.max(0, Number(windowMs || 0)));
+  }
+
+  // Backup timer ensures alignment alerts never stall if no trade candidate was queued
+  if (!alignmentQueueTimer) {
+    alignmentQueueTimer = setTimeout(() => {
+      alignmentQueueTimer = null;
+      if (tradeQueueTimer) return;
+      dispatchFlushChain = dispatchFlushChain
+        .then(() => flushOrderedAlerts())
+        .catch((err) => {
+          console.error(
+            '[strategyEngine] Alignment fallback flush failed:',
+            err.message
+          );
+        });
+    }, ALIGNMENT_FLUSH_WINDOW_MS);
+  }
+}
+
+function clearDispatchTimers() {
+  if (tradeQueueTimer) {
+    clearTimeout(tradeQueueTimer);
+    tradeQueueTimer = null;
+  }
+  if (alignmentQueueTimer) {
+    clearTimeout(alignmentQueueTimer);
+    alignmentQueueTimer = null;
+  }
+}
+
+function queueAlignmentAlert(
   signal,
   marketData,
   rootDiscovered = false
 ) {
   if (!shouldEmitMtfAlignmentAlert(signal, rootDiscovered)) {
-    return false;
+    return;
   }
 
   const key = persistentNotificationKey(ALIGNMENT_PREFIX, signal);
 
-  if (await notificationWasSent(key)) {
-    return false;
-  }
-
-  const result = await sendTelegramBlock(
-    formatMtfAlignmentAlert(alertData(signal, marketData)),
-    key
-  );
-
-  if (!result) return false;
-
-  void markNotificationSent(
+  pendingAlignmentAlerts.set(key, {
     key,
-    signal.symbol,
-    signal.dailyCandleTime,
-    signal.reason
-  ).catch((err) => {
-    console.warn(
-      `[strategyEngine] Failed to mark alignment notification sent for ${signal.symbol}:`,
-      err.message
-    );
+    signal,
+    marketData,
+    rootDiscovered
   });
 
-  return true;
+  scheduleOrderedDispatch(
+    signal.mtfAlignmentFlip === true
+      ? FAST_TRADE_WINDOW_MS
+      : TRADE_RANKING_WINDOW_MS
+  );
 }
 
 function queueTradeCandidate(signal, marketData) {
+  if (!canProcessTradeRecommendations()) return;
+
   const market = {
     volume24hUsd: Number(marketData?.volume24hUsd || 0),
     spreadPct: Number(marketData?.spreadPct ?? 0.02),
@@ -381,22 +455,21 @@ function queueTradeCandidate(signal, marketData) {
     market
   });
 
-  if (tradeQueueTimer) return;
-
-  const windowMs =
+  scheduleOrderedDispatch(
     signal.mtfAlignmentFlip === true
       ? FAST_TRADE_WINDOW_MS
-      : TRADE_RANKING_WINDOW_MS;
-
-  tradeQueueTimer = setTimeout(() => {
-    tradeQueueTimer = null;
-    void flushTradeCandidateQueue();
-  }, windowMs);
+      : TRADE_RANKING_WINDOW_MS
+  );
 }
 
 async function flushTradeCandidateQueue() {
+  if (tradeCandidates.size === 0) return;
+
   const candidates = rankTradeCandidates([...tradeCandidates.values()]);
   tradeCandidates.clear();
+
+  const liveMode = isLiveTradingEnabled();
+  const simulatedMode = !liveMode && isSimulatedTradeModeEnabled();
 
   for (const candidate of candidates) {
     const { signal, market } = candidate;
@@ -420,13 +493,21 @@ async function flushTradeCandidateQueue() {
       if (!eligibility.open) continue;
 
       const plan = buildTradePlan(signal, market);
-      const savedTrade = await ensureTradeFromSignal(signal, plan);
-      if (!savedTrade) continue;
+      const taggedPlan = {
+        ...plan,
+        mode: liveMode ? 'live' : 'simulated',
+        simulated: simulatedMode
+      };
 
-      void sendTelegramBlock(
+      const savedTrade = await ensureTradeFromSignal(signal, taggedPlan);
+      if (!savedTrade && liveMode) continue;
+
+      const result = await sendTelegramBlock(
         formatRecommendationTelegram({
           symbol: signal.symbol,
-          action: 'open',
+          action: liveMode ? 'open' : 'simulate',
+          mode: liveMode ? 'live' : 'simulated',
+          simulated: simulatedMode,
           tvScore: signal.tvScore,
           tvScoreAvailable: signal.tvScoreAvailable,
           tvScorePercent: signal.tvScorePercent,
@@ -437,27 +518,24 @@ async function flushTradeCandidateQueue() {
           mtfValues: signal.mtfValues,
           liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
           reason: signal.reason,
-          plan
+          plan: taggedPlan
         }),
         key
-      )
-        .then((result) => {
-          if (result) {
-            return markNotificationSent(
-              key,
-              signal.symbol,
-              signal.dailyCandleTime,
-              signal.reason
-            );
-          }
-          return null;
-        })
-        .catch((err) => {
+      );
+
+      if (result) {
+        void markNotificationSent(
+          key,
+          signal.symbol,
+          signal.dailyCandleTime,
+          signal.reason
+        ).catch((err) => {
           console.error(
-            `Trade notification failed for ${signal.symbol}:`,
+            `Trade notification mark failed for ${signal.symbol}:`,
             err.message
           );
         });
+      }
     } catch (error) {
       console.error(
         `Trade candidate processing failed for ${signal.symbol}:`,
@@ -469,6 +547,63 @@ async function flushTradeCandidateQueue() {
       await delay(config.TELEGRAM_SEND_DELAY_MS);
     }
   }
+}
+
+async function flushAlignmentAlerts() {
+  if (pendingAlignmentAlerts.size === 0) return;
+
+  const items = [...pendingAlignmentAlerts.values()];
+  pendingAlignmentAlerts.clear();
+
+  for (const item of items) {
+    const { key, signal, marketData, rootDiscovered } = item;
+
+    try {
+      if (!shouldEmitMtfAlignmentAlert(signal, rootDiscovered)) {
+        continue;
+      }
+
+      if (await notificationWasSent(key)) {
+        continue;
+      }
+
+      const result = await sendTelegramBlock(
+        formatMtfAlignmentAlert(alertData(signal, marketData)),
+        key
+      );
+
+      if (result) {
+        void markNotificationSent(
+          key,
+          signal.symbol,
+          signal.dailyCandleTime,
+          signal.reason
+        ).catch((err) => {
+          console.warn(
+            `[strategyEngine] Failed to mark alignment notification sent for ${signal.symbol}:`,
+            err.message
+          );
+        });
+      }
+    } catch (error) {
+      console.error(
+        `MTF alignment alert failed for ${signal.symbol}:`,
+        error.message
+      );
+    }
+
+    if (config.TELEGRAM_SEND_DELAY_MS > 0) {
+      await delay(config.TELEGRAM_SEND_DELAY_MS);
+    }
+  }
+}
+
+async function flushOrderedAlerts() {
+  clearDispatchTimers();
+  // 2. Recommended / simulated blocks second
+  await flushTradeCandidateQueue();
+  // 3. MTF alignment alert blocks third
+  await flushAlignmentAlerts();
 }
 
 async function evaluateSymbol(
@@ -591,15 +726,13 @@ async function evaluateSymbol(
     });
 
     if (sendAlerts) {
-      const sideEffects = [
-        maybeSendAlignmentAlert(signal, marketData, rootDiscovered)
-      ];
-
-      if (hasLiveAccountConfig()) {
+      // Stage trade candidates first and alignment alerts second so flushOrderedAlerts
+      // always emits recommended/simulated blocks before MTF alignment blocks.
+      if (canProcessTradeRecommendations()) {
         queueTradeCandidate(signal, marketData);
       }
 
-      await Promise.all(sideEffects);
+      queueAlignmentAlert(signal, marketData, rootDiscovered);
     }
 
     return {
@@ -1025,8 +1158,14 @@ async function runInitialScan(symbolList) {
   try {
     const roots = await collectCurrentRoots(symbolList);
 
+    // 1. Summary block first
     await sendRootSummary(currentCriteriaRoots(roots), 'startup');
+
+    // Stage trade candidates and alignment alerts across all scanned roots
     await dispatchRoots(roots);
+
+    // 2. Recommended / simulated blocks second, 3. MTF alignment alert blocks third
+    await flushOrderedAlerts();
   } finally {
     batchScanRunning = false;
   }
@@ -1043,8 +1182,14 @@ async function runBoundaryScan() {
 
     const roots = await collectCurrentRoots([...symbols]);
 
+    // 1. Summary block first
     await sendRootSummary(currentCriteriaRoots(roots), 'boundary');
+
+    // Stage trade candidates and alignment alerts across all scanned roots
     await dispatchRoots(roots);
+
+    // 2. Recommended / simulated blocks second, 3. MTF alignment alert blocks third
+    await flushOrderedAlerts();
   } catch (error) {
     console.error('Boundary scan failed:', error);
   } finally {
@@ -1065,6 +1210,10 @@ async function drainDeferredSymbols() {
   await mapWithConcurrency(pending, EVAL_CONCURRENCY, async (symbol) => {
     await processSymbol(symbol);
   });
+
+  if (!batchScanRunning) {
+    await flushOrderedAlerts();
+  }
 }
 
 function resolveBoundaryScanTimeframe() {
