@@ -2,7 +2,7 @@ const WebSocket = require('ws');
 const EventEmitter = require('events');
 const config = require('../config');
 
-const MAX_SUBSCRIBE_ARGS_PER_MESSAGE = 10;
+const MAX_SUBSCRIBE_ARGS_PER_MESSAGE = 20;
 
 class BybitWS extends EventEmitter {
   constructor() {
