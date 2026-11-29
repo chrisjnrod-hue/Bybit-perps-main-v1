@@ -208,14 +208,4 @@ module.exports = {
   evaluateMtfAlignment,
   REQUIRED_MTF_TFS
 };
-```[cite: 10, 14, 17]
 
-### How to Verify
-* Run a flip test or watch live signal logs when the final timeframe (`5`, `15`, `60`, or `240`) turns bullish while the other three are already bullish: confirm `mtfAlignmentFlip === true` and `latestFlippedBullishTimeframe` equals that completing timeframe[cite: 17].
-* Confirm that once all four timeframes are aligned (`wasPreviouslyAligned === true`), subsequent ticks on positive candles do not fire `alignmentFlip` again[cite: 17].
-
-<ElicitationsGroup message="What would you like to check next?">
-  <Elicitation label="Patch strategyEngine.js" query="Please give me the updated strategyEngine.js with pendingReevalSymbols re-queuing."/>
-  <Elicitation label="Inspect macd.js EMA" query="Check macd.js to see if slicing candles for previousHistogram affects EMA accuracy."/>
-  <Elicitation label="Check TV score logs" query="Let's check why TV score still shows unavailable in signal per block."/>
-</ElicitationsGroup>
