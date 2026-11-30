@@ -156,7 +156,7 @@ function dailySignalKey(signal) {
 
 function persistentNotificationKey(type, signal) {
   if (type === ALIGNMENT_PREFIX) {
-    const flipTf = signal.mtfLatestFlippedBullish || 'none';
+    const flipTf = signal.mtfLatestFlippedBullish || 'aligned';
     const flipTime = Number(signal.mtfLatestFlipCandleTime || 0);
     const flipOpenPrice = Number(signal.mtfLatestFlipOpenPrice || 0);
 
@@ -232,11 +232,6 @@ async function getDailyRoot(symbol) {
   };
 }
 
-/*
- * Restore roots already recorded for the currently stored daily candle.
- * This only restores monitoring state; it does not filter which symbols
- * are scanned for current 1D criteria.
- */
 async function getPersistedRootsForCurrentDailyCandles(symbolList) {
   if (!Array.isArray(symbolList) || symbolList.length === 0) {
     return new Map();
@@ -307,19 +302,22 @@ function alertData(signal, marketData) {
   };
 }
 
-function shouldEmitMtfAlignmentAlert(signal) {
+function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
   if (!signal?.symbol) return false;
 
-  const aligned =
+  const allMtfBullish =
     signal.mtfAligned === true &&
     signal.mtfStatus === 'bullish';
 
-  if (!aligned) return false;
+  if (!allMtfBullish) return false;
 
-  // Strict MTF alignment alert:
-  // All MTF TFs must be bullish, and the single last TF/candle to flip
-  // must have closed negative on the previous MACD candle and flipped
-  // positive at open price on the current candle.
+  // Case 1: Upon 1D root discovery, if all MTF TFs are already bullish,
+  // fire the alignment alert immediately.
+  if (rootDiscovered) return true;
+
+  // Case 2: Otherwise (monitoring until all TFs become bullish), require
+  // that the single last TF & candle to flip had previous MACD candle
+  // negative and current candle positive at open price.
   return (
     signal.mtfAlignmentFlip === true &&
     Boolean(signal.mtfLatestFlippedBullish) &&
@@ -328,8 +326,12 @@ function shouldEmitMtfAlignmentAlert(signal) {
   );
 }
 
-async function maybeSendAlignmentAlert(signal, marketData) {
-  if (!shouldEmitMtfAlignmentAlert(signal)) {
+async function maybeSendAlignmentAlert(
+  signal,
+  marketData,
+  rootDiscovered = false
+) {
+  if (!shouldEmitMtfAlignmentAlert(signal, rootDiscovered)) {
     return false;
   }
 
@@ -460,7 +462,6 @@ async function evaluateSymbol(
   evaluatingSymbols.add(symbol);
 
   try {
-    // Fetch all timeframes and market data in parallel for minimum latency.
     const [dailyCandles, marketData, ...mtfResults] = await Promise.all([
       getCandles(symbol, 'D'),
       getMarketDataCached(symbol),
@@ -482,7 +483,6 @@ async function evaluateSymbol(
 
     let activeRoot = activeRoots.get(symbol);
 
-    // A root is valid only for the daily candle on which it was found.
     if (
       activeRoot &&
       activeRoot.dailyCandleTime !== dailyCandleTime
@@ -497,6 +497,7 @@ async function evaluateSymbol(
       Number(discoveredRoot.dailyCandleTime || 0) ===
         Number(dailyCandleTime || 0);
 
+    let rootDiscovered = false;
     let candidateRoot = activeRoot;
 
     if (!candidateRoot && suppliedRootMatchesDailyCandle) {
@@ -510,6 +511,7 @@ async function evaluateSymbol(
       };
 
       activeRoots.set(symbol, candidateRoot);
+      rootDiscovered = discoveredRoot.newlyDiscovered === true;
     }
 
     if (!candidateRoot && detectedRoot) {
@@ -519,6 +521,7 @@ async function evaluateSymbol(
       };
 
       activeRoots.set(symbol, candidateRoot);
+      rootDiscovered = true;
     }
 
     if (!candidateRoot) {
@@ -557,7 +560,7 @@ async function evaluateSymbol(
     if (!signal) return null;
 
     if (sendAlerts) {
-      await maybeSendAlignmentAlert(signal, marketData);
+      await maybeSendAlignmentAlert(signal, marketData, rootDiscovered);
 
       if (hasLiveAccountConfig()) {
         queueTradeCandidate(signal, marketData);
@@ -687,10 +690,6 @@ function handleMarketUpdate(symbol) {
   scheduleSymbolEvaluation(symbol);
 }
 
-/*
- * fetchAllSymbols() provides the complete Bybit active linear USDT perpetual
- * universe without any secondary symbol filters.
- */
 async function discoverSymbols() {
   const instruments = await fetchAllSymbols();
 
@@ -862,13 +861,6 @@ async function sendRootSummary(roots, scanType) {
   return unseenRoots;
 }
 
-/*
- * Check every discovered symbol in parallel for the current 1D root criteria:
- * - positiveFlip, OR
- * - openAndPriceAboveMa7.
- *
- * No symbol filters are applied here; every symbol in symbolList is scanned.
- */
 async function collectCurrentRoots(symbolList) {
   let checked = 0;
   let macdFlipMatches = 0;
@@ -991,7 +983,6 @@ async function runInitialScan(symbolList) {
   try {
     const roots = await collectCurrentRoots(symbolList);
 
-    // Run summary notification and MTF evaluation concurrently.
     await Promise.all([
       sendRootSummary(currentCriteriaRoots(roots), 'startup'),
       dispatchRoots(roots)
