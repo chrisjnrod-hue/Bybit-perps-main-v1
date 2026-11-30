@@ -39,7 +39,6 @@ function getCurrentAndPreviousHistogram(candles) {
     };
   }
 
-  // Single MACD series with open price for the active (last) candle:
   // histogram[length - 2] = prior closed candle MACD histogram
   // histogram[length - 1] = active candle MACD histogram at open price
   const { histogram } = macdSeries(candles, {
@@ -124,9 +123,7 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     candleTimes[timeframe] = lastCandleTime;
     activeOpenPrices[timeframe] = activeOpenPrice;
 
-    // Strict flip condition on this timeframe & candle:
-    // 1. Prior closed MACD candle was negative (< 0)
-    // 2. Current candle at open price is positive (> 0)
+    // Strict flip: prior closed MACD candle < 0 and current candle at open > 0.
     const strictCandleFlip =
       previousHistogram !== null &&
       previousHistogram < 0 &&
@@ -168,16 +165,16 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     status = 'neutral';
   }
 
-  // If a prior snapshot exists, prioritize timeframes that were not already
-  // bullish, while still accepting double/multi-TF strict flips.
-  const newlyCompletedTfs = prevSnapshotValues
+  // Prefer timeframes that were not already bullish in previousSnapshot,
+  // while allowing single or double/multi-timeframe flips.
+  const newlyBullishFlips = prevSnapshotValues
     ? flippedBullish.filter((tf) => prevSnapshotValues[tf] !== 'bullish')
     : flippedBullish;
 
-  const candidatePool =
-    newlyCompletedTfs.length > 0 ? newlyCompletedTfs : flippedBullish;
+  const baseFlipTfs =
+    newlyBullishFlips.length > 0 ? newlyBullishFlips : flippedBullish;
 
-  const strictFlipCandidates = candidatePool
+  const allStrictCandidates = baseFlipTfs
     .filter((timeframe) => values[timeframe] === 'bullish')
     .map((timeframe) => ({
       timeframe,
@@ -193,25 +190,26 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
       return (TF_ORDER[b.timeframe] || 0) - (TF_ORDER[a.timeframe] || 0);
     });
 
-  // Accept all valid strict flipping timeframes completing alignment
-  // (supports single or double/multi-timeframe flips).
-  const completingFlips = strictFlipCandidates.map((item) => item.timeframe);
-  const latestFlippedBullish = strictFlipCandidates[0] || null;
-
-  const unseenFlipCandidates = strictFlipCandidates.filter(
+  // Prefer unseen (timeframe:candleTime) flips if any exist; otherwise
+  // fall back to strict candidates so reporting remains consistent.
+  const unseenCandidates = allStrictCandidates.filter(
     (item) => !seenFlipKeys.has(item.flipKey)
   );
+
+  const activeCandidates =
+    unseenCandidates.length > 0 ? unseenCandidates : allStrictCandidates;
+
+  const completingFlips = activeCandidates.map((item) => item.timeframe);
+  const latestFlippedBullish = activeCandidates[0] || null;
 
   const alignmentFlip =
     aligned &&
     !wasPreviouslyAligned &&
-    unseenFlipCandidates.length > 0;
+    unseenCandidates.length > 0;
 
   const nextEmittedFlipKeys = new Set(seenFlipKeys);
-  if (aligned) {
-    for (const item of strictFlipCandidates) {
-      nextEmittedFlipKeys.add(item.flipKey);
-    }
+  for (const item of allStrictCandidates) {
+    nextEmittedFlipKeys.add(item.flipKey);
   }
 
   return {
@@ -245,3 +243,6 @@ module.exports = {
   evaluateMtfAlignment,
   REQUIRED_MTF_TFS
 };
+```[cite: 5, 7]
+
+If you can share one example of a signal where `lastflipcandletf` was wrong or missing (including which MTFs were bullish/negative before and at the alert), I can narrow it down further.
