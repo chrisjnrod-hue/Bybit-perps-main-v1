@@ -85,13 +85,12 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
   for (const timeframe of REQUIRED_MTF_TFS) {
     const candles = sortCandlesAsc(candlesByTf[timeframe]);
 
-    // Active candle: calculate MACD with its open price.
+    // Active candle: MACD calculated at its open price.
     const currentHistogram = getHistogram(candles, {
       useOpenForLastCandle: true
     });
 
-    // Previous candle: exclude the active candle and calculate strictly
-    // from historical closed values.
+    // Previous closed candle: MACD excluding the active candle.
     const previousHistogram =
       candles.length >= 27
         ? getHistogram(candles.slice(0, -1), {
@@ -111,8 +110,8 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     candleTimes[timeframe] = lastCandleTime;
     activeOpenPrices[timeframe] = activeOpenPrice;
 
-    // Strict flip rule: prior MACD candle closed negative (< 0) and
-    // current candle at open price flipped positive (> 0).
+    // Strict flip on this timeframe/candle:
+    // previous closed MACD candle < 0 AND current candle at open > 0.
     const strictCandleFlip =
       previousHistogram !== null &&
       previousHistogram < 0 &&
@@ -141,6 +140,7 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     (timeframe) => values[timeframe] === 'neutral'
   ).length;
 
+  // All MTF timeframes must currently be bullish.
   const aligned = bullishCount === REQUIRED_MTF_TFS.length;
   const wasPreviouslyAligned = previousSnapshot?.aligned === true;
 
@@ -154,7 +154,7 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     status = 'neutral';
   }
 
-  // Isolate strictly the single latest timeframe & candle that flipped positive.
+  // Only the single last timeframe & candle to flip positive completes alignment.
   const strictFlipCandidates = flippedBullish
     .filter((timeframe) => values[timeframe] === 'bullish')
     .map((timeframe) => ({
@@ -180,10 +180,12 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     latestFlippedBullish !== null &&
     !seenFlipKeys.has(latestFlippedBullish.flipKey);
 
+  // Trigger alignmentFlip when transitioning into full MTF bullish alignment
+  // via the last timeframe/candle flipping from prior closed < 0 to open > 0.
   const alignmentFlip =
     aligned &&
     !wasPreviouslyAligned &&
-    isNewUnseenFlip;
+ ll   isNewUnseenFlip;
 
   const nextEmittedFlipKeys = new Set(seenFlipKeys);
   if (aligned && latestFlippedBullish) {
