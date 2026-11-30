@@ -243,6 +243,3 @@ module.exports = {
   evaluateMtfAlignment,
   REQUIRED_MTF_TFS
 };
-```[cite: 5, 7]
-
-If you can share one example of a signal where `lastflipcandletf` was wrong or missing (including which MTFs were bullish/negative before and at the alert), I can narrow it down further.
