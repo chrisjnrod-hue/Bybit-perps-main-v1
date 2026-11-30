@@ -12,10 +12,16 @@ const {
 } = require('./liquidityGuard');
 
 const lastMtfSnapshots = new Map();
+const tvRatingCacheBySymbol = new Map();
 
 const EQUITY_CACHE_TTL_MS = Math.max(
   500,
   Number(config.ACCOUNT_EQUITY_CACHE_TTL_MS || 3000)
+);
+
+const TV_RATING_CACHE_TTL_MS = Math.max(
+  5000,
+  Number(config.TV_RATING_CACHE_TTL_MS || 60000)
 );
 
 let cachedEquity = {
@@ -183,13 +189,69 @@ async function evaluateLiquiditySafe(symbol, currentPrice, ticker) {
   return liquidity;
 }
 
-async function getTvRatingSafe(symbol) {
+function normalizeTvRating(raw) {
+  const numericScore = Number(raw?.score);
+  const numericPercent = Number(raw?.percent);
+  const available =
+    raw?.available === true && Number.isFinite(numericScore);
+
+  if (!available) {
+    return null;
+  }
+
+  return {
+    available: true,
+    score: numericScore,
+    percent: Number.isFinite(numericPercent) ? numericPercent : null,
+    label: raw.label || 'unrated'
+  };
+}
+
+async function getTvRatingSafe(symbol, dailyCandleTime = null) {
+  const now = Date.now();
+  const cached = tvRatingCacheBySymbol.get(symbol);
+
+  if (
+    cached &&
+    cached.rating &&
+    cached.dailyCandleTime === dailyCandleTime &&
+    now - cached.fetchedAt < TV_RATING_CACHE_TTL_MS
+  ) {
+    return cached.rating;
+  }
+
   try {
-    return await getTradingViewRating(symbol);
+    const raw = await getTradingViewRating(symbol);
+    const valid = normalizeTvRating(raw);
+
+    if (valid) {
+      tvRatingCacheBySymbol.set(symbol, {
+        dailyCandleTime,
+        rating: valid,
+        fetchedAt: now
+      });
+      return valid;
+    }
+
+    if (cached && cached.rating) {
+      return cached.rating;
+    }
+
+    return {
+      available: false,
+      score: null,
+      percent: null,
+      label: 'N/A'
+    };
   } catch (error) {
     console.warn(
       `[signalManager] TradingView rating lookup skipped for ${symbol}: ${error.message}`
     );
+
+    if (cached && cached.rating) {
+      return cached.rating;
+    }
+
     return {
       available: false,
       score: null,
@@ -285,13 +347,13 @@ async function evaluateSignal(
     aligned: mtf.aligned,
     values: { ...mtf.values },
     candleTimes: { ...mtf.candleTimes },
-    activeOpenPrices: { ...mtf.activeOpenPrices }
+    activeOpenPrices: { ...mtf.activeOpenPrices },
+    emittedFlipKeys: [...(mtf.emittedFlipKeys || [])]
   });
 
-  // Execute external/DB lookups concurrently instead of sequentially.
   const [liquidity, tvRating, previousState] = await Promise.all([
     evaluateLiquiditySafe(symbol, currentPrice, ticker),
-    getTvRatingSafe(symbol),
+    getTvRatingSafe(symbol, dailyCandleTime),
     getMtfState(symbol, 'D')
   ]);
 
@@ -307,19 +369,14 @@ async function evaluateSignal(
   const numericTvScore = Number(tvRating?.score);
   const numericTvPercent = Number(tvRating?.percent);
   const tvAvailable =
-    tvRating?.available === true &&
-    Number.isFinite(numericTvScore);
+    tvRating?.available === true && Number.isFinite(numericTvScore);
 
   const decision =
     mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
 
-  // Sub-MTF candle information only; do not fall back to 1D candle fields.
-  const latestFlippedTf =
-    mtf.latestFlippedBullishTimeframe || null;
-  const latestFlipTime =
-    mtf.latestFlipCandleTime || null;
-  const latestFlipOpenPrice =
-    mtf.latestFlipOpenPrice || null;
+  const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
+  const latestFlipTime = mtf.latestFlipCandleTime || null;
+  const latestFlipOpenPrice = mtf.latestFlipOpenPrice || null;
 
   const signal = {
     symbol,
@@ -342,8 +399,7 @@ async function evaluateSignal(
       tvAvailable && Number.isFinite(numericTvPercent)
         ? numericTvPercent
         : null,
-    tvScoreLabel:
-      tvAvailable ? tvRating.label || 'unrated' : 'N/A',
+    tvScoreLabel: tvAvailable ? tvRating.label || 'unrated' : 'N/A',
     tvScoreAvailable: tvAvailable,
 
     mtfStatus: mtf.status,
@@ -367,8 +423,7 @@ async function evaluateSignal(
     liquidity,
 
     mtfTransition:
-      previousState?.state &&
-      previousState.state !== mtf.status
+      previousState?.state && previousState.state !== mtf.status
         ? `${previousState.state}->${mtf.status}`
         : 'stable'
   };
@@ -385,3 +440,4 @@ module.exports = {
   evaluateSignal,
   detectDailyRootSignal
 };
+```[cite: 6]
