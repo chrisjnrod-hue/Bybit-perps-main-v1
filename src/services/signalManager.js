@@ -1,5 +1,5 @@
 const config = require('../config');
-const { getMtfState, setMtfState } = require('../db');
+const { getMtfState, setMtfState, recordSignal } = require('../db');
 const { evaluateMtfAlignment } = require('./mtfAlignment');
 const { sma } = require('./ma');
 const { macdSeries, macdHistogram } = require('./macd');
@@ -12,61 +12,64 @@ const {
 } = require('./liquidityGuard');
 
 const lastMtfSnapshots = new Map();
-const EQUITY_LOOKUP_TIMEOUT_MS = Math.max(
-  1500,
-  Number(config.EQUITY_LOOKUP_TIMEOUT_MS || config.BYBIT_REST_TIMEOUT_MS || 7000)
-);
-const TV_LOOKUP_TIMEOUT_MS = Math.max(
-  1500,
-  Number(config.TRADINGVIEW_RATING_TIMEOUT_MS || 5000)
-);
-const STATE_LOOKUP_TIMEOUT_MS = Math.max(
-  1500,
-  Number(config.STATE_LOOKUP_TIMEOUT_MS || 3000)
+
+const EQUITY_CACHE_TTL_MS = Math.max(
+  500,
+  Number(config.ACCOUNT_EQUITY_CACHE_TTL_MS || 3000)
 );
 
-function withTimeout(promise, timeoutMs, fallbackValue, label = 'lookup') {
-  if (!timeoutMs || timeoutMs <= 0) {
-    return Promise.resolve(promise).catch((err) => {
-      console.warn(`[signalManager] ${label} failed: ${err.message}`);
-      return fallbackValue;
-    });
+let cachedEquity = {
+  totalEquityUsd: null,
+  fetchedAt: 0,
+  inFlight: null
+};
+
+async function getCachedAccountEquity() {
+  const now = Date.now();
+  if (
+    Number.isFinite(cachedEquity.totalEquityUsd) &&
+    cachedEquity.totalEquityUsd > 0 &&
+    now - cachedEquity.fetchedAt < EQUITY_CACHE_TTL_MS
+  ) {
+    return { totalEquityUsd: cachedEquity.totalEquityUsd };
   }
 
-  let timer = null;
-  let settled = false;
+  if (cachedEquity.inFlight) {
+    return cachedEquity.inFlight;
+  }
 
-  const timeoutPromise = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        console.warn(`[signalManager] ${label} timed out after ${timeoutMs}ms`);
-        resolve(fallbackValue);
+  cachedEquity.inFlight = (async () => {
+    try {
+      const res = await getAccountEquity();
+      const equity = Number(res?.totalEquityUsd);
+      if (Number.isFinite(equity) && equity > 0) {
+        cachedEquity.totalEquityUsd = equity;
+        cachedEquity.fetchedAt = Date.now();
       }
-    }, timeoutMs);
-    timer.unref?.();
-  });
+      return res;
+    } finally {
+      cachedEquity.inFlight = null;
+    }
+  })();
 
-  return Promise.race([
-    Promise.resolve(promise)
-      .then((value) => {
-        if (!settled) {
-          settled = true;
-          return value;
-        }
-        return fallbackValue;
-      })
-      .catch((err) => {
-        if (!settled) {
-          settled = true;
-          console.warn(`[signalManager] ${label} failed: ${err.message}`);
-        }
-        return fallbackValue;
-      }),
-    timeoutPromise
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
+  return cachedEquity.inFlight;
+}
+
+function getCandleTimestamp(candle) {
+  return Number(
+    candle?.open_time ??
+      candle?.start ??
+      candle?.t ??
+      candle?.timestamp ??
+      0
+  );
+}
+
+function sortCandlesAsc(candles = []) {
+  if (!Array.isArray(candles)) return [];
+  return [...candles].sort(
+    (a, b) => getCandleTimestamp(a) - getCandleTimestamp(b)
+  );
 }
 
 function getCurrentPrice(ticker, latestDailyCandle) {
@@ -77,9 +80,10 @@ function getCurrentPrice(ticker, latestDailyCandle) {
 }
 
 function detectStrictBullishDailyFlip(daily = []) {
-  if (!Array.isArray(daily) || daily.length < 27) return false;
+  const orderedDaily = sortCandlesAsc(daily);
+  if (orderedDaily.length < 27) return false;
 
-  const { histogram } = macdSeries(daily, {
+  const { histogram } = macdSeries(orderedDaily, {
     useOpenForLastCandle: true
   });
 
@@ -97,13 +101,14 @@ function detectStrictBullishDailyFlip(daily = []) {
 }
 
 function evaluateDailyRootCriteria(daily = [], ticker = {}) {
-  if (!Array.isArray(daily) || daily.length < 8) return null;
+  const orderedDaily = sortCandlesAsc(daily);
+  if (orderedDaily.length < 8) return null;
 
-  const latest = daily[daily.length - 1];
+  const latest = orderedDaily[orderedDaily.length - 1];
   const currentOpen = Number(latest?.open || 0);
   const currentPrice = getCurrentPrice(ticker, latest);
 
-  const recentCloses = daily
+  const recentCloses = orderedDaily
     .slice(-8, -1)
     .map((candle) => Number(candle.close || 0));
 
@@ -113,7 +118,7 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
 
   const ma7 = sma(recentCloses, 7);
   const openAndPriceAboveMa7 = currentOpen > ma7 && currentPrice > ma7;
-  const positiveFlip = detectStrictBullishDailyFlip(daily);
+  const positiveFlip = detectStrictBullishDailyFlip(orderedDaily);
 
   if (!openAndPriceAboveMa7 && !positiveFlip) return null;
 
@@ -121,15 +126,14 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
     '1D open-candle histogram flipped positive after prior closed candle was negative';
 
   if (openAndPriceAboveMa7 && positiveFlip) {
-    reason =
-      '1D open and current price above 7MA with positive hist flip';
+    reason = '1D open and current price above 7MA with positive hist flip';
   } else if (openAndPriceAboveMa7) {
     reason = '1D open and current price above 7MA';
   }
 
   return {
     symbol: ticker.symbol || null,
-    dailyCandleTime: Number(latest?.open_time || 0) || null,
+    dailyCandleTime: getCandleTimestamp(latest) || null,
     currentOpen,
     currentPrice,
     ma7,
@@ -143,18 +147,71 @@ function detectDailyRootSignal(daily = [], ticker = {}) {
   return evaluateDailyRootCriteria(daily, ticker);
 }
 
+async function evaluateLiquiditySafe(symbol, currentPrice, ticker) {
+  let liquidity = {
+    valid: false,
+    reason: 'Live account equity unavailable'
+  };
+
+  try {
+    const { totalEquityUsd } = await getCachedAccountEquity();
+
+    if (Number.isFinite(totalEquityUsd) && totalEquityUsd > 0) {
+      const targetPositionUsd =
+        (totalEquityUsd * liquidityConfig.riskPercentage) /
+        liquidityConfig.stopLossPercentage;
+
+      liquidity = checkLiquidity(
+        {
+          symbol,
+          lastPrice: currentPrice,
+          volume24hUsd: Number(
+            ticker?.volume24hUsd || ticker?.turnover24h || 0
+          ),
+          spreadPct: Number(ticker?.spreadPct || 0),
+          topOfBookDepthUsd: Number(ticker?.topOfBookDepthUsd || 0)
+        },
+        targetPositionUsd
+      );
+    }
+  } catch (error) {
+    console.warn(
+      `[signalManager] Equity/liquidity check skipped for ${symbol}: ${error.message}`
+    );
+  }
+
+  return liquidity;
+}
+
+async function getTvRatingSafe(symbol) {
+  try {
+    return await getTradingViewRating(symbol);
+  } catch (error) {
+    console.warn(
+      `[signalManager] TradingView rating lookup skipped for ${symbol}: ${error.message}`
+    );
+    return {
+      available: false,
+      score: null,
+      percent: null,
+      label: 'N/A'
+    };
+  }
+}
+
 async function evaluateSignal(
   symbol,
   candlesByTf = {},
   ticker = {},
   options = {}
 ) {
-  const daily = Array.isArray(candlesByTf.D) ? candlesByTf.D : [];
+  const daily = sortCandlesAsc(
+    Array.isArray(candlesByTf.D) ? candlesByTf.D : []
+  );
   if (daily.length < 8) return null;
 
   const latestDailyCandle = daily[daily.length - 1];
-  const dailyCandleTime =
-    Number(latestDailyCandle?.open_time || 0) || null;
+  const dailyCandleTime = getCandleTimestamp(latestDailyCandle) || null;
 
   const detectedRoot = evaluateDailyRootCriteria(daily, {
     ...ticker,
@@ -215,10 +272,10 @@ async function evaluateSignal(
 
   const mtf = evaluateMtfAlignment(
     {
-      '5': candlesByTf['5'] || [],
-      '15': candlesByTf['15'] || [],
-      '60': candlesByTf['60'] || [],
-      '240': candlesByTf['240'] || []
+      '5': sortCandlesAsc(candlesByTf['5'] || []),
+      '15': sortCandlesAsc(candlesByTf['15'] || []),
+      '60': sortCandlesAsc(candlesByTf['60'] || []),
+      '240': sortCandlesAsc(candlesByTf['240'] || [])
     },
     previousSnapshot
   );
@@ -231,58 +288,12 @@ async function evaluateSignal(
     activeOpenPrices: { ...mtf.activeOpenPrices }
   });
 
-  const fallbackTvRating = {
-    available: false,
-    score: null,
-    percent: null,
-    label: 'N/A'
-  };
-
-  const [equityResult, tvResult, previousState] = await Promise.all([
-    withTimeout(
-      getAccountEquity(),
-      EQUITY_LOOKUP_TIMEOUT_MS,
-      null,
-      `getAccountEquity:${symbol}`
-    ),
-    withTimeout(
-      getTradingViewRating(symbol),
-      TV_LOOKUP_TIMEOUT_MS,
-      fallbackTvRating,
-      `getTradingViewRating:${symbol}`
-    ),
-    withTimeout(
-      getMtfState(symbol, 'D'),
-      STATE_LOOKUP_TIMEOUT_MS,
-      null,
-      `getMtfState:${symbol}`
-    )
+  // Execute external/DB lookups concurrently instead of sequentially.
+  const [liquidity, tvRating, previousState] = await Promise.all([
+    evaluateLiquiditySafe(symbol, currentPrice, ticker),
+    getTvRatingSafe(symbol),
+    getMtfState(symbol, 'D')
   ]);
-
-  let liquidity = {
-    valid: false,
-    reason: 'Live account equity unavailable'
-  };
-
-  const totalEquityUsd = Number(equityResult?.totalEquityUsd);
-  if (Number.isFinite(totalEquityUsd) && totalEquityUsd > 0) {
-    const targetPositionUsd =
-      (totalEquityUsd * liquidityConfig.riskPercentage) /
-      liquidityConfig.stopLossPercentage;
-
-    liquidity = checkLiquidity(
-      {
-        symbol,
-        lastPrice: currentPrice,
-        volume24hUsd: Number(
-          ticker?.volume24hUsd || ticker?.turnover24h || 0
-        ),
-        spreadPct: Number(ticker?.spreadPct || 0),
-        topOfBookDepthUsd: Number(ticker?.topOfBookDepthUsd || 0)
-      },
-      targetPositionUsd
-    );
-  }
 
   const customRating = calculateCustomRating({
     macdFlip: positiveFlip,
@@ -293,19 +304,22 @@ async function evaluateSignal(
     priceBelow14Ma: false
   });
 
-  const tvRating = tvResult || fallbackTvRating;
-
   const numericTvScore = Number(tvRating?.score);
   const numericTvPercent = Number(tvRating?.percent);
   const tvAvailable =
-    tvRating?.available === true && Number.isFinite(numericTvScore);
+    tvRating?.available === true &&
+    Number.isFinite(numericTvScore);
 
   const decision =
     mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
 
-  const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
-  const latestFlipTime = mtf.latestFlipCandleTime || null;
-  const latestFlipOpenPrice = mtf.latestFlipOpenPrice || null;
+  // Sub-MTF candle information only; do not fall back to 1D candle fields.
+  const latestFlippedTf =
+    mtf.latestFlippedBullishTimeframe || null;
+  const latestFlipTime =
+    mtf.latestFlipCandleTime || null;
+  const latestFlipOpenPrice =
+    mtf.latestFlipOpenPrice || null;
 
   const signal = {
     symbol,
@@ -328,7 +342,8 @@ async function evaluateSignal(
       tvAvailable && Number.isFinite(numericTvPercent)
         ? numericTvPercent
         : null,
-    tvScoreLabel: tvAvailable ? tvRating.label || 'unrated' : 'N/A',
+    tvScoreLabel:
+      tvAvailable ? tvRating.label || 'unrated' : 'N/A',
     tvScoreAvailable: tvAvailable,
 
     mtfStatus: mtf.status,
@@ -339,6 +354,7 @@ async function evaluateSignal(
     mtfAligned: mtf.aligned,
     mtfAlignmentFlip: mtf.alignmentFlip,
     mtfFlippedBullish: mtf.flippedBullish,
+    mtfCompletingFlips: mtf.completingFlips,
     mtfFlipCandleTimes: mtf.flipCandleTimes,
     mtfFlipOpenPrices: mtf.flipOpenPrices,
     latestFlippedBullishTimeframe: latestFlippedTf,
@@ -351,16 +367,16 @@ async function evaluateSignal(
     liquidity,
 
     mtfTransition:
-      previousState?.state && previousState.state !== mtf.status
+      previousState?.state &&
+      previousState.state !== mtf.status
         ? `${previousState.state}->${mtf.status}`
         : 'stable'
   };
 
-  void setMtfState(symbol, 'D', mtf.status).catch((err) => {
-    console.warn(
-      `[signalManager] Failed to persist MTF state for ${symbol}: ${err.message}`
-    );
-  });
+  await Promise.all([
+    setMtfState(symbol, 'D', mtf.status),
+    recordSignal(signal)
+  ]);
 
   return signal;
 }
