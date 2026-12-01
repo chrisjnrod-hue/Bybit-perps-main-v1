@@ -86,6 +86,20 @@ function directionFromHistogram(histogram) {
   return 'neutral';
 }
 
+function MTF_Diag(payload = {}) {
+  try {
+    console.log(
+      '[MTF_Diag]',
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        ...payload
+      })
+    );
+  } catch (err) {
+    console.log('[MTF_Diag]', payload);
+  }
+}
+
 function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
   const values = {};
   const previousValues = {};
@@ -104,6 +118,7 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
   );
 
   const prevSnapshotValues = previousSnapshot?.values || null;
+  const hasPreviousSnapshot = Boolean(previousSnapshot);
 
   for (const timeframe of REQUIRED_MTF_TFS) {
     const candles = sortCandlesAsc(candlesByTf[timeframe]);
@@ -123,10 +138,12 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     candleTimes[timeframe] = lastCandleTime;
     activeOpenPrices[timeframe] = activeOpenPrice;
 
-    // Strict flip: prior closed MACD candle < 0 and current candle at open > 0.
+    // Strict flip: prior closed MACD candle < 0 (negative) and
+    // current active candle > 0 (bullish) at candle open price.
     const strictCandleFlip =
       previousHistogram !== null &&
       previousHistogram < 0 &&
+      previousDirection === 'negative' &&
       currentHistogram !== null &&
       currentHistogram > 0 &&
       currentDirection === 'bullish' &&
@@ -165,8 +182,8 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     status = 'neutral';
   }
 
-  // Prefer timeframes that were not already bullish in previousSnapshot,
-  // while allowing single or double/multi-timeframe flips.
+  // Allow single or multi-TF flips on the current candle at open price,
+  // prioritizing TFs that were not already bullish in previousSnapshot.
   const newlyBullishFlips = prevSnapshotValues
     ? flippedBullish.filter((tf) => prevSnapshotValues[tf] !== 'bullish')
     : flippedBullish;
@@ -190,25 +207,23 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
       return (TF_ORDER[b.timeframe] || 0) - (TF_ORDER[a.timeframe] || 0);
     });
 
-  // Prefer unseen (timeframe:candleTime) flips if any exist; otherwise
-  // fall back to strict candidates so reporting remains consistent.
+  // Only treat unseen (timeframe:candleTime) strict flips as active new flips;
+  // never fall back to already-seen flips.
   const unseenCandidates = allStrictCandidates.filter(
     (item) => !seenFlipKeys.has(item.flipKey)
   );
 
-  const activeCandidates =
-    unseenCandidates.length > 0 ? unseenCandidates : allStrictCandidates;
-
-  const completingFlips = activeCandidates.map((item) => item.timeframe);
-  const latestFlippedBullish = activeCandidates[0] || null;
+  const completingFlips = unseenCandidates.map((item) => item.timeframe);
+  const latestFlippedBullish = unseenCandidates[0] || null;
 
   const alignmentFlip =
     aligned &&
+    hasPreviousSnapshot &&
     !wasPreviouslyAligned &&
     unseenCandidates.length > 0;
 
   const nextEmittedFlipKeys = new Set(seenFlipKeys);
-  for (const item of allStrictCandidates) {
+  for (const item of unseenCandidates) {
     nextEmittedFlipKeys.add(item.flipKey);
   }
 
@@ -241,5 +256,6 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
 
 module.exports = {
   evaluateMtfAlignment,
-  REQUIRED_MTF_TFS
+  REQUIRED_MTF_TFS,
+  MTF_Diag
 };
