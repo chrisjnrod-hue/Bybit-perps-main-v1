@@ -24,6 +24,8 @@ const TV_RATING_CACHE_TTL_MS = Math.max(
   Number(config.TV_RATING_CACHE_TTL_MS || 60000)
 );
 
+const HISTOGRAM_EPSILON = 1e-9;
+
 let cachedEquity = {
   totalEquityUsd: null,
   fetchedAt: 0,
@@ -101,8 +103,8 @@ function detectStrictBullishDailyFlip(daily = []) {
   return (
     Number.isFinite(prev) &&
     Number.isFinite(curr) &&
-    prev < 0 &&
-    curr > 0
+    prev < -HISTOGRAM_EPSILON &&
+    curr > HISTOGRAM_EPSILON
   );
 }
 
@@ -320,9 +322,9 @@ async function evaluateSignal(
   });
 
   const dailyHistogramDirection =
-    currentDailyHistogram > 0
+    currentDailyHistogram > HISTOGRAM_EPSILON
       ? 'bullish'
-      : currentDailyHistogram < 0
+      : currentDailyHistogram < -HISTOGRAM_EPSILON
         ? 'negative'
         : 'neutral';
 
@@ -407,6 +409,8 @@ async function evaluateSignal(
     mtfPreviousValues: mtf.previousValues,
     mtfHistogramValues: mtf.histogramValues,
     mtfPreviousHistogramValues: mtf.previousHistogramValues,
+    mtfCandleTimes: mtf.candleTimes,
+    mtfActiveOpenPrices: mtf.activeOpenPrices,
     mtfAligned: mtf.aligned,
     mtfAlignmentFlip: mtf.alignmentFlip,
     mtfFlippedBullish: mtf.flippedBullish,
@@ -440,3 +444,4 @@ module.exports = {
   evaluateSignal,
   detectDailyRootSignal
 };
+```[cite: 7, 8, 10]
