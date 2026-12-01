@@ -243,4 +243,3 @@ module.exports = {
   evaluateMtfAlignment,
   REQUIRED_MTF_TFS
 };
-```[cite: 7, 10]
