@@ -7,6 +7,7 @@ const TF_ORDER = {
   '60': 3,
   '240': 4
 };
+const HISTOGRAM_EPSILON = 1e-9;
 
 function normalizeEpochMs(raw) {
   const num = Number(raw || 0);
@@ -81,8 +82,8 @@ function getLastCandleOpen(candles) {
 
 function directionFromHistogram(histogram) {
   if (histogram === null) return 'neutral';
-  if (histogram > 0) return 'bullish';
-  if (histogram < 0) return 'negative';
+  if (histogram > HISTOGRAM_EPSILON) return 'bullish';
+  if (histogram < -HISTOGRAM_EPSILON) return 'negative';
   return 'neutral';
 }
 
@@ -123,15 +124,18 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     candleTimes[timeframe] = lastCandleTime;
     activeOpenPrices[timeframe] = activeOpenPrice;
 
-    // Strict flip: prior closed MACD candle < 0 and current candle at open > 0.
+    // Guard against sub-epsilon floating-point noise around zero:
+    // prior closed MACD < -EPSILON and current candle at open > +EPSILON.
     const strictCandleFlip =
       previousHistogram !== null &&
-      previousHistogram < 0 &&
+      previousHistogram < -HISTOGRAM_EPSILON &&
       currentHistogram !== null &&
-      currentHistogram > 0 &&
+      currentHistogram > HISTOGRAM_EPSILON &&
       currentDirection === 'bullish' &&
       lastCandleTime !== null &&
-      activeOpenPrice !== null;
+      lastCandleTime > 0 &&
+      activeOpenPrice !== null &&
+      activeOpenPrice > 0;
 
     if (strictCandleFlip) {
       flippedBullish.push(timeframe);
@@ -165,8 +169,6 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     status = 'neutral';
   }
 
-  // Prefer timeframes that were not already bullish in previousSnapshot,
-  // while allowing single or double/multi-timeframe flips.
   const newlyBullishFlips = prevSnapshotValues
     ? flippedBullish.filter((tf) => prevSnapshotValues[tf] !== 'bullish')
     : flippedBullish;
@@ -190,8 +192,6 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
       return (TF_ORDER[b.timeframe] || 0) - (TF_ORDER[a.timeframe] || 0);
     });
 
-  // Prefer unseen (timeframe:candleTime) flips if any exist; otherwise
-  // fall back to strict candidates so reporting remains consistent.
   const unseenCandidates = allStrictCandidates.filter(
     (item) => !seenFlipKeys.has(item.flipKey)
   );
@@ -243,3 +243,4 @@ module.exports = {
   evaluateMtfAlignment,
   REQUIRED_MTF_TFS
 };
+```[cite: 7, 10]
