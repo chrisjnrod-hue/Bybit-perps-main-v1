@@ -1,15 +1,31 @@
 const { Pool } = require('pg');
 const config = require('./config');
 
+const poolMax = Math.max(
+  1,
+  Math.min(20, Number(config.DB_POOL_MAX || 5))
+);
+
 const pool = new Pool({
   connectionString: config.DATABASE_URL,
-  ssl: config.DB_SSL === true || String(config.DB_SSL).toLowerCase() === 'true'
-    ? { rejectUnauthorized: false }
-    : false
+  max: poolMax,
+  idleTimeoutMillis: Math.max(
+    1000,
+    Number(config.DB_IDLE_TIMEOUT_MS || 10000)
+  ),
+  connectionTimeoutMillis: Math.max(
+    2000,
+    Number(config.DB_CONNECTION_TIMEOUT_MS || 10000)
+  ),
+  ssl:
+    config.DB_SSL === true ||
+    String(config.DB_SSL).toLowerCase() === 'true'
+      ? { rejectUnauthorized: false }
+      : false
 });
 
 pool.on('error', (err) => {
-  console.error('Unexpected PostgreSQL pool error:', err);
+  console.error('Unexpected PostgreSQL pool error:', err.message);
 });
 
 let schemaMigrated = false;
@@ -24,7 +40,10 @@ async function ensureSignalFloatColumns() {
     `);
     schemaMigrated = true;
   } catch (err) {
-    console.warn('[db] Signal column migration skipped or already applied:', err.message);
+    console.warn(
+      '[db] Signal column migration skipped or already applied:',
+      err.message
+    );
     schemaMigrated = true;
   }
 }
@@ -205,7 +224,12 @@ async function updateOpenTradeStatus(symbol, status, reason = null) {
   await pool.query(sql, params);
 }
 
-async function hasRecentSignal(symbol, dailyCandleTime, reason, windowMinutes = 30) {
+async function hasRecentSignal(
+  symbol,
+  dailyCandleTime,
+  reason,
+  windowMinutes = 30
+) {
   const result = await pool.query(
     `
     SELECT 1
@@ -349,11 +373,19 @@ async function purgeStaleCache() {
       AND r.row_num > 200
   `);
 
-  await pool.query(`DELETE FROM signals WHERE created_at < $1`, [signalsCutoff]);
-  await pool.query(`DELETE FROM mtf_events WHERE event_time < $1`, [mtfEventsCutoff]);
-  await pool.query(`DELETE FROM scan_runs WHERE created_at < $1`, [scanRunsCutoff]);
+  await pool.query(`DELETE FROM signals WHERE created_at < $1`, [
+    signalsCutoff
+  ]);
+  await pool.query(`DELETE FROM mtf_events WHERE event_time < $1`, [
+    mtfEventsCutoff
+  ]);
+  await pool.query(`DELETE FROM scan_runs WHERE created_at < $1`, [
+    scanRunsCutoff
+  ]);
 
-  console.log(`Stale cache cleanup completed at ${new Date(now).toISOString()}`);
+  console.log(
+    `Stale cache cleanup completed at ${new Date(now).toISOString()}`
+  );
 }
 
 module.exports = {
