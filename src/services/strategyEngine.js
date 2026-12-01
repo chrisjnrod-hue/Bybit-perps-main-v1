@@ -1295,4 +1295,3 @@ module.exports = {
   syncOpenTradesFromMarket,
   runBoundaryScan
 };
-```[cite: 1, 2, 3]
