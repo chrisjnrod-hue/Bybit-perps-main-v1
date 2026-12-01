@@ -1,6 +1,6 @@
 const config = require('../config');
 const { getMtfState, setMtfState, recordSignal } = require('../db');
-const { evaluateMtfAlignment } = require('./mtfAlignment');
+const { evaluateMtfAlignment, MTF_Diag } = require('./mtfAlignment');
 const { sma } = require('./ma');
 const { macdSeries, macdHistogram } = require('./macd');
 const { calculateCustomRating } = require('./customRatingEngine');
@@ -294,14 +294,21 @@ async function evaluateSignal(
     .slice(-8, -1)
     .map((candle) => Number(candle.close || 0));
 
+  const fallbackCurrentPrice = getCurrentPrice(ticker, latestDailyCandle);
+  const fallbackMa7 = sma(recentCloses, 7);
+  const fallbackOpen = Number(latestDailyCandle?.open || 0);
+  const fallbackOpenAndPriceAboveMa7 =
+    fallbackOpen > fallbackMa7 && fallbackCurrentPrice > fallbackMa7;
+  const fallbackPositiveFlip = detectStrictBullishDailyFlip(daily);
+
   const rootCriteria = detectedRoot || {
     symbol,
     dailyCandleTime,
-    currentOpen: Number(latestDailyCandle?.open || 0),
-    currentPrice: getCurrentPrice(ticker, latestDailyCandle),
-    ma7: sma(recentCloses, 7),
-    openAndPriceAboveMa7: false,
-    positiveFlip: false,
+    currentOpen: fallbackOpen,
+    currentPrice: fallbackCurrentPrice,
+    ma7: fallbackMa7,
+    openAndPriceAboveMa7: fallbackOpenAndPriceAboveMa7,
+    positiveFlip: fallbackPositiveFlip,
     reason:
       options.activeRootReason ||
       'Active 1D root; monitoring MTF alignment'
@@ -349,6 +356,25 @@ async function evaluateSignal(
     candleTimes: { ...mtf.candleTimes },
     activeOpenPrices: { ...mtf.activeOpenPrices },
     emittedFlipKeys: [...(mtf.emittedFlipKeys || [])]
+  });
+
+  MTF_Diag({
+    event: 'mtf_evaluated',
+    symbol,
+    dailyCandleTime,
+    detectedRoot: Boolean(detectedRoot),
+    monitoringSameDailyRoot,
+    hadPreviousSnapshot: Boolean(previousSnapshot),
+    status: mtf.status,
+    aligned: mtf.aligned,
+    alignmentFlip: mtf.alignmentFlip,
+    values: mtf.values,
+    previousValues: mtf.previousValues,
+    flippedBullish: mtf.flippedBullish,
+    completingFlips: mtf.completingFlips,
+    latestFlippedBullishTimeframe: mtf.latestFlippedBullishTimeframe,
+    latestFlipCandleTime: mtf.latestFlipCandleTime,
+    latestFlipOpenPrice: mtf.latestFlipOpenPrice
   });
 
   const [liquidity, tvRating, previousState] = await Promise.all([
