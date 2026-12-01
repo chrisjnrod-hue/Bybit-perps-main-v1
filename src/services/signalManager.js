@@ -263,6 +263,50 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
   }
 }
 
+function logMtfDiagnostics(symbol, dailyCandleTime, previousSnapshot, mtf) {
+  const tfs = ['5', '15', '60', '240'];
+  const perTf = {};
+
+  for (const tf of tfs) {
+    const prevHist = mtf.previousHistogramValues?.[tf];
+    const currHist = mtf.histogramValues?.[tf];
+    const openTimeMs = mtf.candleTimes?.[tf] || null;
+
+    perTf[tf] = {
+      prevSnapState: previousSnapshot?.values?.[tf] ?? null,
+      state: mtf.values?.[tf] ?? null,
+      prevHist:
+        typeof prevHist === 'number' && Number.isFinite(prevHist)
+          ? Number(prevHist.toPrecision(6))
+          : null,
+      currHist:
+        typeof currHist === 'number' && Number.isFinite(currHist)
+          ? Number(currHist.toPrecision(6))
+          : null,
+      openPrice: mtf.activeOpenPrices?.[tf] ?? null,
+      candleIso: openTimeMs ? new Date(openTimeMs).toISOString() : null
+    };
+  }
+
+  const flipIso = mtf.latestFlipCandleTime
+    ? new Date(Number(mtf.latestFlipCandleTime)).toISOString()
+    : null;
+
+  console.log(
+    `[MTF_DIAG] symbol=${symbol} ` +
+      `day=${dailyCandleTime} ` +
+      `hasPrevSnap=${Boolean(previousSnapshot)} ` +
+      `prevAligned=${Boolean(previousSnapshot?.aligned)} ` +
+      `aligned=${Boolean(mtf.aligned)} ` +
+      `alignFlip=${Boolean(mtf.alignmentFlip)} ` +
+      `completing=${JSON.stringify(mtf.completingFlips || [])} ` +
+      `latestFlipTf=${mtf.latestFlippedBullishTimeframe || 'none'} ` +
+      `flipIso=${flipIso || 'none'} ` +
+      `flipOpen=${mtf.latestFlipOpenPrice ?? 'none'} ` +
+      `tfs=${JSON.stringify(perTf)}`
+  );
+}
+
 async function evaluateSignal(
   symbol,
   candlesByTf = {},
@@ -343,6 +387,8 @@ async function evaluateSignal(
     },
     previousSnapshot
   );
+
+  logMtfDiagnostics(symbol, dailyCandleTime, previousSnapshot, mtf);
 
   lastMtfSnapshots.set(symbol, {
     dailyCandleTime,
@@ -444,4 +490,3 @@ module.exports = {
   evaluateSignal,
   detectDailyRootSignal
 };
-
