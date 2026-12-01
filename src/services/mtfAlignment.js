@@ -40,7 +40,7 @@ function getCurrentAndPreviousHistogram(candles) {
   }
 
   // histogram[length - 2] = prior closed candle MACD histogram
-  // histogram[length - 1] = active candle MACD histogram evaluated at open price
+  // histogram[length - 1] = active candle MACD histogram at open price
   const { histogram } = macdSeries(candles, {
     useOpenForLastCandle: true
   });
@@ -123,7 +123,7 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     candleTimes[timeframe] = lastCandleTime;
     activeOpenPrices[timeframe] = activeOpenPrice;
 
-    // Strict flip: prior closed MACD histogram < 0 and active candle at open > 0
+    // Strict flip: prior closed MACD candle < 0 and current candle at open > 0.
     const strictCandleFlip =
       previousHistogram !== null &&
       previousHistogram < 0 &&
@@ -165,72 +165,51 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     status = 'neutral';
   }
 
-  // Only consider strict flips on the current/active candle of each timeframe.
-  // If we have a previous snapshot, prioritize timeframes that were not already
-  // bullish in the prior snapshot so pre-existing bullish TFs don't mask the
-  // completing TF(s).
-  const strictCandidates = flippedBullish
+  // Prefer timeframes that were not already bullish in previousSnapshot,
+  // while allowing single or double/multi-timeframe flips.
+  const newlyBullishFlips = prevSnapshotValues
+    ? flippedBullish.filter((tf) => prevSnapshotValues[tf] !== 'bullish')
+    : flippedBullish;
+
+  const baseFlipTfs =
+    newlyBullishFlips.length > 0 ? newlyBullishFlips : flippedBullish;
+
+  const allStrictCandidates = baseFlipTfs
     .filter((timeframe) => values[timeframe] === 'bullish')
     .map((timeframe) => ({
       timeframe,
       candleTime: flipCandleTimes[timeframe],
       openPrice: flipOpenPrices[timeframe],
-      flipKey: `${timeframe}:${flipCandleTimes[timeframe]}`,
-      wasNotBullishInPrevSnapshot:
-        !prevSnapshotValues || prevSnapshotValues[timeframe] !== 'bullish'
+      flipKey: `${timeframe}:${flipCandleTimes[timeframe]}`
     }))
     .sort((a, b) => {
       if ((b.candleTime || 0) !== (a.candleTime || 0)) {
         return (b.candleTime || 0) - (a.candleTime || 0);
       }
+
       return (TF_ORDER[b.timeframe] || 0) - (TF_ORDER[a.timeframe] || 0);
     });
 
-  // Isolate the latest candle timestamp among strict current-candle flips.
-  // Supports single or multiple timeframes flipping simultaneously on that latest candle.
-  const newlyTransitioned = strictCandidates.filter(
-    (item) => item.wasNotBullishInPrevSnapshot
-  );
-  const candidatePool =
-    newlyTransitioned.length > 0 ? newlyTransitioned : strictCandidates;
-
-  const latestFlipTimestamp =
-    candidatePool.length > 0
-      ? Math.max(...candidatePool.map((item) => item.candleTime || 0))
-      : null;
-
-  const latestCandleCompletingFlips =
-    latestFlipTimestamp !== null
-      ? candidatePool.filter((item) => item.candleTime === latestFlipTimestamp)
-      : [];
-
-  const unseenCompletingFlips = latestCandleCompletingFlips.filter(
+  // Prefer unseen (timeframe:candleTime) flips if any exist; otherwise
+  // fall back to strict candidates so reporting remains consistent.
+  const unseenCandidates = allStrictCandidates.filter(
     (item) => !seenFlipKeys.has(item.flipKey)
   );
 
-  // Trigger alignmentFlip only when alignment completes (false -> true)
-  // via at least one unseen strict flip on the latest candle.
+  const activeCandidates =
+    unseenCandidates.length > 0 ? unseenCandidates : allStrictCandidates;
+
+  const completingFlips = activeCandidates.map((item) => item.timeframe);
+  const latestFlippedBullish = activeCandidates[0] || null;
+
   const alignmentFlip =
     aligned &&
     !wasPreviouslyAligned &&
-    unseenCompletingFlips.length > 0;
+    unseenCandidates.length > 0;
 
-  const reportedFlips =
-    unseenCompletingFlips.length > 0
-      ? unseenCompletingFlips
-      : latestCandleCompletingFlips;
-
-  const completingFlips = reportedFlips.map((item) => item.timeframe);
-  const latestFlippedBullish = reportedFlips[0] || null;
-
-  // Only mark flip keys as emitted once they actually complete alignment.
-  // Intermediate flips while aligned === false are NOT recorded here so they
-  // cannot block the completion trigger when the final TF aligns.
   const nextEmittedFlipKeys = new Set(seenFlipKeys);
-  if (alignmentFlip) {
-    for (const item of unseenCompletingFlips) {
-      nextEmittedFlipKeys.add(item.flipKey);
-    }
+  for (const item of allStrictCandidates) {
+    nextEmittedFlipKeys.add(item.flipKey);
   }
 
   return {
