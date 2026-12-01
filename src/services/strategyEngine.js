@@ -100,6 +100,7 @@ const deferredSymbols = new Set();
 const bufferedKlines = new Map();
 const tradeCandidates = new Map();
 const activeRoots = new Map();
+const discoveredRootKeys = new Set();
 const evaluatingSymbols = new Set();
 const reevaluateSymbols = new Set();
 
@@ -150,23 +151,45 @@ function hasLiveAccountConfig() {
   );
 }
 
+function normalizeEpochMs(raw) {
+  const num = Number(raw || 0);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num < 1e12 ? num * 1000 : num;
+}
+
 function dailySignalKey(signal) {
-  return `${signal.symbol}:${Number(signal.dailyCandleTime || 0)}`;
+  return `${signal.symbol}:${normalizeEpochMs(signal.dailyCandleTime) || 0}`;
+}
+
+function rootDiscoveryKey(symbol, dailyCandleTime) {
+  return `${symbol}:${normalizeEpochMs(dailyCandleTime) || 0}`;
+}
+
+function markRootDiscovered(symbol, dailyCandleTime) {
+  const normalizedTime = normalizeEpochMs(dailyCandleTime);
+  if (!symbol || !normalizedTime) return false;
+  const key = rootDiscoveryKey(symbol, normalizedTime);
+  if (discoveredRootKeys.has(key)) return false;
+  discoveredRootKeys.add(key);
+  return true;
+}
+
+function hasRootBeenDiscovered(symbol, dailyCandleTime) {
+  const normalizedTime = normalizeEpochMs(dailyCandleTime);
+  if (!symbol || !normalizedTime) return false;
+  return discoveredRootKeys.has(rootDiscoveryKey(symbol, normalizedTime));
 }
 
 function persistentNotificationKey(type, signal) {
   if (type === ALIGNMENT_PREFIX) {
-    const flipTf = signal.mtfLatestFlippedBullish || 'aligned';
-    const flipTime = Number(signal.mtfLatestFlipCandleTime || 0);
-    const flipOpenPrice = Number(signal.mtfLatestFlipOpenPrice || 0);
+    const completingFlips = Array.isArray(signal.mtfCompletingFlips)
+      ? [...signal.mtfCompletingFlips].sort().join(',')
+      : '';
+    const flipTf =
+      completingFlips || signal.mtfLatestFlippedBullish || 'aligned';
+    const flipTime = normalizeEpochMs(signal.mtfLatestFlipCandleTime) || 0;
 
-    return [
-      type,
-      dailySignalKey(signal),
-      flipTf,
-      flipTime,
-      flipOpenPrice
-    ].join(':');
+    return [type, dailySignalKey(signal), flipTf, flipTime].join(':');
   }
 
   return `${type}:${dailySignalKey(signal)}`;
@@ -217,7 +240,7 @@ async function getDailyRoot(symbol) {
 
   const latestDailyCandle = dailyCandles[dailyCandles.length - 1];
   const dailyCandleTime =
-    Number(latestDailyCandle?.open_time || 0) || null;
+    normalizeEpochMs(latestDailyCandle?.open_time) || null;
 
   const root = detectDailyRootSignal(dailyCandles, {
     symbol,
@@ -225,7 +248,7 @@ async function getDailyRoot(symbol) {
   });
 
   return {
-    root: root ? { ...root, symbol } : null,
+    root: root ? { ...root, symbol, dailyCandleTime } : null,
     dailyCandleTime,
     dailyCandles,
     marketData
@@ -261,7 +284,7 @@ async function getPersistedRootsForCurrentDailyCandles(symbolList) {
         row.symbol,
         {
           symbol: row.symbol,
-          dailyCandleTime: Number(row.daily_candle_time) || null,
+          dailyCandleTime: normalizeEpochMs(row.daily_candle_time) || null,
           reason: row.reason || 'Previously recorded 1D root'
         }
       ])
@@ -289,6 +312,7 @@ function alertData(signal, marketData) {
     tvScoreAvailable: signal.tvScoreAvailable,
     mtfStatus: signal.mtfStatus,
     mtfValues: signal.mtfValues,
+    mtfCompletingFlips: signal.mtfCompletingFlips,
     mtfLatestFlippedBullish: signal.mtfLatestFlippedBullish,
     mtfLatestFlipCandleTime: signal.mtfLatestFlipCandleTime,
     mtfLatestFlipOpenPrice: signal.mtfLatestFlipOpenPrice,
@@ -302,7 +326,7 @@ function alertData(signal, marketData) {
   };
 }
 
-function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
+function shouldEmitMtfAlignmentAlert(signal, isInstantDiscovery = false) {
   if (!signal?.symbol) return false;
 
   const allMtfBullish =
@@ -311,15 +335,19 @@ function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
 
   if (!allMtfBullish) return false;
 
-  // Case 1: Upon 1D root discovery, if all MTF TFs are already bullish,
-  // fire the alignment alert immediately.
-  if (rootDiscovered) return true;
+  // 1. Instant alert upon initial 1D root discovery if all MTF TFs are already bullish.
+  if (isInstantDiscovery) return true;
 
-  // Case 2: Otherwise (monitoring until all TFs become bullish), require
-  // that the single last TF & candle to flip had previous MACD candle
-  // negative and current candle positive at open price.
+  // 2. While monitoring an active 1D root, fire only when alignment completes
+  // via a strict current-candle flip (prev closed histogram < 0, current at open > 0),
+  // supporting single or multiple simultaneous flips on the latest candle.
+  const hasCompletingFlip =
+    Array.isArray(signal.mtfCompletingFlips) &&
+    signal.mtfCompletingFlips.length > 0;
+
   return (
     signal.mtfAlignmentFlip === true &&
+    hasCompletingFlip &&
     Boolean(signal.mtfLatestFlippedBullish) &&
     Number(signal.mtfLatestFlipCandleTime) > 0 &&
     Number(signal.mtfLatestFlipOpenPrice) > 0
@@ -329,9 +357,9 @@ function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
 async function maybeSendAlignmentAlert(
   signal,
   marketData,
-  rootDiscovered = false
+  isInstantDiscovery = false
 ) {
-  if (!shouldEmitMtfAlignmentAlert(signal, rootDiscovered)) {
+  if (!shouldEmitMtfAlignmentAlert(signal, isInstantDiscovery)) {
     return false;
   }
 
@@ -474,7 +502,7 @@ async function evaluateSymbol(
 
     const latestDailyCandle = dailyCandles[dailyCandles.length - 1];
     const dailyCandleTime =
-      Number(latestDailyCandle?.open_time || 0) || null;
+      normalizeEpochMs(latestDailyCandle?.open_time) || null;
 
     const detectedRoot = detectDailyRootSignal(dailyCandles, {
       symbol,
@@ -485,7 +513,7 @@ async function evaluateSymbol(
 
     if (
       activeRoot &&
-      activeRoot.dailyCandleTime !== dailyCandleTime
+      normalizeEpochMs(activeRoot.dailyCandleTime) !== dailyCandleTime
     ) {
       activeRoots.delete(symbol);
       marketDataCache.delete(symbol);
@@ -494,10 +522,10 @@ async function evaluateSymbol(
 
     const suppliedRootMatchesDailyCandle =
       discoveredRoot &&
-      Number(discoveredRoot.dailyCandleTime || 0) ===
+      normalizeEpochMs(discoveredRoot.dailyCandleTime) ===
         Number(dailyCandleTime || 0);
 
-    let rootDiscovered = false;
+    let isInstantDiscovery = false;
     let candidateRoot = activeRoot;
 
     if (!candidateRoot && suppliedRootMatchesDailyCandle) {
@@ -511,17 +539,17 @@ async function evaluateSymbol(
       };
 
       activeRoots.set(symbol, candidateRoot);
-      rootDiscovered = discoveredRoot.newlyDiscovered === true;
+      isInstantDiscovery = discoveredRoot.newlyDiscovered === true;
     }
 
     if (!candidateRoot && detectedRoot) {
       candidateRoot = {
         dailyCandleTime,
-        root: { ...detectedRoot, symbol }
+        root: { ...detectedRoot, symbol, dailyCandleTime }
       };
 
       activeRoots.set(symbol, candidateRoot);
-      rootDiscovered = true;
+      isInstantDiscovery = markRootDiscovered(symbol, dailyCandleTime);
     }
 
     if (!candidateRoot) {
@@ -560,7 +588,7 @@ async function evaluateSymbol(
     if (!signal) return null;
 
     if (sendAlerts) {
-      await maybeSendAlignmentAlert(signal, marketData, rootDiscovered);
+      await maybeSendAlignmentAlert(signal, marketData, isInstantDiscovery);
 
       if (hasLiveAccountConfig()) {
         queueTradeCandidate(signal, marketData);
@@ -884,7 +912,7 @@ async function collectCurrentRoots(symbolList) {
 
         if (
           activeRoot &&
-          activeRoot.dailyCandleTime !== result.dailyCandleTime
+          normalizeEpochMs(activeRoot.dailyCandleTime) !== result.dailyCandleTime
         ) {
           activeRoots.delete(symbol);
         }
@@ -894,12 +922,12 @@ async function collectCurrentRoots(symbolList) {
 
         const persistedMatchesDailyCandle =
           persistedRoot &&
-          Number(persistedRoot.dailyCandleTime || 0) ===
+          normalizeEpochMs(persistedRoot.dailyCandleTime) ===
             Number(result.dailyCandleTime || 0);
 
         const activeMatchesDailyCandle =
           activeRoot &&
-          Number(activeRoot.dailyCandleTime || 0) ===
+          normalizeEpochMs(activeRoot.dailyCandleTime) ===
             Number(result.dailyCandleTime || 0);
 
         if (currentRoot) {
@@ -922,15 +950,21 @@ async function collectCurrentRoots(symbolList) {
 
         const alreadyKnown =
           Boolean(activeMatchesDailyCandle) ||
-          Boolean(persistedMatchesDailyCandle);
+          Boolean(persistedMatchesDailyCandle) ||
+          hasRootBeenDiscovered(symbol, result.dailyCandleTime);
+
+        const newlyDiscovered =
+          Boolean(currentRoot) &&
+          !alreadyKnown &&
+          markRootDiscovered(symbol, result.dailyCandleTime);
 
         return {
           symbol,
           dailyCandleTime: result.dailyCandleTime,
           reason: rootToMonitor.reason,
-          root: rootToMonitor,
+          root: { ...rootToMonitor, symbol, dailyCandleTime: result.dailyCandleTime },
           currentCriteriaMatched: Boolean(currentRoot),
-          newlyDiscovered: Boolean(currentRoot) && !alreadyKnown
+          newlyDiscovered
         };
       } catch (error) {
         errors += 1;
