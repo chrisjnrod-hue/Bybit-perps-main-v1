@@ -20,8 +20,6 @@ const {
   detectDailyRootSignal
 } = require('./signalManager');
 
-const { MTF_Diag } = require('./mtfAlignment');
-
 const {
   shouldOpenTrade,
   rankTradeCandidates,
@@ -305,56 +303,27 @@ function alertData(signal, marketData) {
 }
 
 function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
-  if (!signal?.symbol) {
-    return { emit: false, condition: null, reason: 'missing_signal' };
-  }
+  if (!signal?.symbol) return false;
 
   const allMtfBullish =
     signal.mtfAligned === true &&
     signal.mtfStatus === 'bullish';
 
-  if (!allMtfBullish) {
-    return {
-      emit: false,
-      condition: null,
-      reason: `mtf_not_all_bullish:${signal.mtfStatus || 'unknown'}`
-    };
-  }
+  if (!allMtfBullish) return false;
 
-  // Condition 1: All MTF TFs are bullish upon 1D root discovery.
-  if (rootDiscovered) {
-    return {
-      emit: true,
-      condition: '1_root_discovery_all_bullish',
-      reason: 'all_mtf_bullish_on_root_discovery'
-    };
-  }
+  // Case 1: Upon 1D root discovery, if all MTF TFs are already bullish,
+  // fire the alignment alert immediately.
+  if (rootDiscovered) return true;
 
-  // Condition 2: Monitoring after root discovery; require strict flip from
-  // previous negative to current positive at candle open price (1 or >1 TF).
-  const completingFlips = Array.isArray(signal.mtfCompletingFlips)
-    ? signal.mtfCompletingFlips
-    : [];
-
-  const hasValidFlipDetails =
-    completingFlips.length > 0 &&
+  // Case 2: Otherwise (monitoring until all TFs become bullish), require
+  // that the single last TF & candle to flip had previous MACD candle
+  // negative and current candle positive at open price.
+  return (
+    signal.mtfAlignmentFlip === true &&
     Boolean(signal.mtfLatestFlippedBullish) &&
     Number(signal.mtfLatestFlipCandleTime) > 0 &&
-    Number(signal.mtfLatestFlipOpenPrice) > 0;
-
-  if (signal.mtfAlignmentFlip === true && hasValidFlipDetails) {
-    return {
-      emit: true,
-      condition: '2_strict_open_flip_aligned',
-      reason: `strict_flip_at_open:${completingFlips.join(',')}`
-    };
-  }
-
-  return {
-    emit: false,
-    condition: null,
-    reason: 'waiting_for_strict_negative_to_positive_open_flip'
-  };
+    Number(signal.mtfLatestFlipOpenPrice) > 0
+  );
 }
 
 async function maybeSendAlignmentAlert(
@@ -362,32 +331,13 @@ async function maybeSendAlignmentAlert(
   marketData,
   rootDiscovered = false
 ) {
-  const decision = shouldEmitMtfAlignmentAlert(signal, rootDiscovered);
-
-  if (!decision.emit) {
-    MTF_Diag({
-      event: 'alignment_alert_skipped',
-      symbol: signal?.symbol,
-      dailyCandleTime: signal?.dailyCandleTime,
-      rootDiscovered,
-      reason: decision.reason,
-      mtfStatus: signal?.mtfStatus,
-      mtfValues: signal?.mtfValues,
-      completingFlips: signal?.mtfCompletingFlips || []
-    });
+  if (!shouldEmitMtfAlignmentAlert(signal, rootDiscovered)) {
     return false;
   }
 
   const key = persistentNotificationKey(ALIGNMENT_PREFIX, signal);
 
   if (await notificationWasSent(key)) {
-    MTF_Diag({
-      event: 'alignment_alert_deduped',
-      symbol: signal.symbol,
-      dailyCandleTime: signal.dailyCandleTime,
-      condition: decision.condition,
-      key
-    });
     return false;
   }
 
@@ -396,16 +346,7 @@ async function maybeSendAlignmentAlert(
     key
   );
 
-  if (!result) {
-    MTF_Diag({
-      event: 'alignment_alert_send_failed',
-      symbol: signal.symbol,
-      dailyCandleTime: signal.dailyCandleTime,
-      condition: decision.condition,
-      key
-    });
-    return false;
-  }
+  if (!result) return false;
 
   await markNotificationSent(
     key,
@@ -413,19 +354,6 @@ async function maybeSendAlignmentAlert(
     signal.dailyCandleTime,
     signal.reason
   );
-
-  MTF_Diag({
-    event: 'alignment_alert_sent',
-    symbol: signal.symbol,
-    dailyCandleTime: signal.dailyCandleTime,
-    condition: decision.condition,
-    reason: decision.reason,
-    completingFlips: signal.mtfCompletingFlips || [],
-    latestFlippedBullish: signal.mtfLatestFlippedBullish,
-    latestFlipCandleTime: signal.mtfLatestFlipCandleTime,
-    latestFlipOpenPrice: signal.mtfLatestFlipOpenPrice,
-    key
-  });
 
   return true;
 }
@@ -992,14 +920,17 @@ async function collectCurrentRoots(symbolList) {
 
         if (!rootToMonitor) return null;
 
+        const alreadyKnown =
+          Boolean(activeMatchesDailyCandle) ||
+          Boolean(persistedMatchesDailyCandle);
+
         return {
           symbol,
           dailyCandleTime: result.dailyCandleTime,
           reason: rootToMonitor.reason,
           root: rootToMonitor,
           currentCriteriaMatched: Boolean(currentRoot),
-          newlyDiscovered:
-            Boolean(currentRoot) && !activeMatchesDailyCandle
+          newlyDiscovered: Boolean(currentRoot) && !alreadyKnown
         };
       } catch (error) {
         errors += 1;
