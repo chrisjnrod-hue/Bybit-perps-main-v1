@@ -92,6 +92,7 @@ let boundaryScanRunning = false;
 let cleanupRunning = false;
 let lastCleanupAt = 0;
 let tradeQueueTimer = null;
+let boundaryTimer = null;
 
 const symbols = new Set();
 const marketDataCache = new Map();
@@ -311,13 +312,8 @@ function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
 
   if (!allMtfBullish) return false;
 
-  // Case 1: Upon 1D root discovery, if all MTF TFs are already bullish,
-  // fire the alignment alert immediately.
   if (rootDiscovered) return true;
 
-  // Case 2: Otherwise (monitoring until all TFs become bullish), require
-  // that the single last TF & candle to flip had previous MACD candle
-  // negative and current candle positive at open price.
   return (
     signal.mtfAlignmentFlip === true &&
     Boolean(signal.mtfLatestFlippedBullish) &&
@@ -767,6 +763,11 @@ function rootSummaryKey(root) {
   return persistentNotificationKey(ROOT_SUMMARY_PREFIX, root);
 }
 
+function buildSingleSignalBlock(roots) {
+  const chunks = formatSummaryTelegramChunks(roots || []);
+  return chunks.filter(Boolean).join('\n\n').trim();
+}
+
 async function sendRootSummary(roots, scanType) {
   const summaryRoots = (roots || []).map((root) => ({
     ...root,
@@ -776,24 +777,15 @@ async function sendRootSummary(roots, scanType) {
   if (scanType === 'startup') {
     if (summaryRoots.length === 0) return [];
 
-    const chunks = formatSummaryTelegramChunks(summaryRoots);
-    const batchKey = `${scanType}:${Date.now()}`;
-    let allChunksSent = true;
+    const blockText = buildSingleSignalBlock(summaryRoots);
+    if (!blockText) return [];
 
-    for (let index = 0; index < chunks.length; index++) {
-      const result = await sendTelegramBlock(
-        chunks[index],
-        `${batchKey}:chunk:${index}`
-      );
+    const batchKey = `${scanType}:${summaryRoots
+      .map((root) => root.summaryKey)
+      .join('|')}`;
 
-      if (!result) allChunksSent = false;
-
-      if (config.TELEGRAM_SEND_DELAY_MS > 0) {
-        await delay(config.TELEGRAM_SEND_DELAY_MS);
-      }
-    }
-
-    if (!allChunksSent) return [];
+    const sent = await sendTelegramBlock(blockText, batchKey);
+    if (!sent) return [];
 
     await Promise.all(
       summaryRoots.map((root) =>
@@ -809,46 +801,35 @@ async function sendRootSummary(roots, scanType) {
     return summaryRoots;
   }
 
-  const seenFlags = await Promise.all(
-    summaryRoots.map((root) => notificationWasSent(root.summaryKey))
+  // For boundary scans: only include newly discovered signals that have not yet been sent.
+  const candidateNewRoots = summaryRoots.filter(
+    (root) => root.newlyDiscovered === true
   );
-  const unseenRoots = summaryRoots.filter((_, idx) => !seenFlags[idx]);
 
-  if (unseenRoots.length === 0) {
-    const hourlyBucket = new Date().toISOString().slice(0, 13);
+  const seenFlags = await Promise.all(
+    candidateNewRoots.map((root) => notificationWasSent(root.summaryKey))
+  );
+  const unseenNewRoots = candidateNewRoots.filter((_, idx) => !seenFlags[idx]);
 
-    await sendTelegramBlock(
-      'No new signals at this time interval.',
-      `no-new-root:${scanType}:${hourlyBucket}`
+  if (unseenNewRoots.length === 0) {
+    console.log(
+      `[strategyEngine] Boundary scan (${scanType}): no new signals to report.`
     );
-
     return [];
   }
 
-  const chunks = formatSummaryTelegramChunks(unseenRoots);
-  const batchKey = `${scanType}:${unseenRoots
+  const blockText = buildSingleSignalBlock(unseenNewRoots);
+  if (!blockText) return [];
+
+  const batchKey = `${scanType}:new:${unseenNewRoots
     .map((root) => root.summaryKey)
     .join('|')}`;
 
-  let allChunksSent = true;
-
-  for (let index = 0; index < chunks.length; index++) {
-    const result = await sendTelegramBlock(
-      chunks[index],
-      `${batchKey}:chunk:${index}`
-    );
-
-    if (!result) allChunksSent = false;
-
-    if (config.TELEGRAM_SEND_DELAY_MS > 0) {
-      await delay(config.TELEGRAM_SEND_DELAY_MS);
-    }
-  }
-
-  if (!allChunksSent) return [];
+  const sent = await sendTelegramBlock(blockText, batchKey);
+  if (!sent) return [];
 
   await Promise.all(
-    unseenRoots.map((root) =>
+    unseenNewRoots.map((root) =>
       markNotificationSent(
         root.summaryKey,
         root.symbol,
@@ -858,7 +839,7 @@ async function sendRootSummary(roots, scanType) {
     )
   );
 
-  return unseenRoots;
+  return unseenNewRoots;
 }
 
 async function collectCurrentRoots(symbolList) {
@@ -954,13 +935,14 @@ async function collectCurrentRoots(symbolList) {
   return roots;
 }
 
-async function dispatchRoots(roots) {
+async function dispatchRoots(roots, { sendAlerts = true } = {}) {
   await mapWithConcurrency(
     roots,
     EVAL_CONCURRENCY,
     async (root) => {
       try {
         await evaluateSymbol(root.symbol, {
+          sendAlerts,
           discoveredRoot: root
         });
       } catch (error) {
@@ -977,6 +959,12 @@ function currentCriteriaRoots(roots) {
   return (roots || []).filter((root) => root.currentCriteriaMatched);
 }
 
+function newlyMatchedCriteriaRoots(roots) {
+  return (roots || []).filter(
+    (root) => root.currentCriteriaMatched && root.newlyDiscovered
+  );
+}
+
 async function runInitialScan(symbolList) {
   batchScanRunning = true;
 
@@ -985,7 +973,7 @@ async function runInitialScan(symbolList) {
 
     await Promise.all([
       sendRootSummary(currentCriteriaRoots(roots), 'startup'),
-      dispatchRoots(roots)
+      dispatchRoots(roots, { sendAlerts: true })
     ]);
   } finally {
     batchScanRunning = false;
@@ -993,22 +981,37 @@ async function runInitialScan(symbolList) {
 }
 
 async function runBoundaryScan() {
-  if (boundaryScanRunning) return;
+  if (boundaryScanRunning) {
+    console.warn(
+      '[strategyEngine] Boundary scan skipped because a previous boundary scan is still running.'
+    );
+    return;
+  }
 
   boundaryScanRunning = true;
   batchScanRunning = true;
+
+  const startedAt = Date.now();
+  console.log('[strategyEngine] Running scheduled boundary scan...');
 
   try {
     marketDataCache.clear();
 
     const roots = await collectCurrentRoots([...symbols]);
+    const newSignals = newlyMatchedCriteriaRoots(roots);
 
-    await Promise.all([
-      sendRootSummary(currentCriteriaRoots(roots), 'boundary'),
-      dispatchRoots(roots)
-    ]);
+    await sendRootSummary(newSignals, 'boundary');
+
+    if (newSignals.length > 0) {
+      await dispatchRoots(newSignals, { sendAlerts: true });
+    }
+
+    console.log(
+      `[strategyEngine] Boundary scan completed in ${Date.now() - startedAt}ms ` +
+        `(${newSignals.length} new signal(s)).`
+    );
   } catch (error) {
-    console.error('Boundary scan failed:', error);
+    console.error('[strategyEngine] Boundary scan failed:', error);
   } finally {
     batchScanRunning = false;
     boundaryScanRunning = false;
@@ -1079,14 +1082,25 @@ function nextWallClockBoundaryDelayMs(timeframe = '15') {
 }
 
 function scheduleNextBoundary() {
+  if (boundaryTimer) {
+    clearTimeout(boundaryTimer);
+    boundaryTimer = null;
+  }
+
   const timeframe = resolveBoundaryScanTimeframe();
+  const delayMs = nextWallClockBoundaryDelayMs(timeframe);
 
-  const timer = setTimeout(async () => {
-    await runBoundaryScan();
+  console.log(
+    `[strategyEngine] Next boundary scan scheduled in ${Math.round(delayMs / 1000)}s (tf=${timeframe}).`
+  );
+
+  boundaryTimer = setTimeout(async () => {
+    boundaryTimer = null;
     scheduleNextBoundary();
-  }, nextWallClockBoundaryDelayMs(timeframe));
+    await runBoundaryScan();
+  }, delayMs);
 
-  timer.unref?.();
+  boundaryTimer.unref?.();
 }
 
 async function performDailyCleanup() {
@@ -1216,6 +1230,10 @@ async function bootstrapStrategy() {
 
   if (isBoundaryScanEnabled()) {
     scheduleNextBoundary();
+  } else {
+    console.warn(
+      '[strategyEngine] Boundary scan is disabled (ENABLE_BOUNDARY_SCAN is false).'
+    );
   }
 }
 
