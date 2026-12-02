@@ -1,4 +1,4 @@
-const { macdSeries } = require('./macd');
+const macdModule = require('./macd');
 
 const REQUIRED_MTF_TFS = ['5', '15', '60', '240'];
 const TF_ORDER = {
@@ -8,6 +8,7 @@ const TF_ORDER = {
   '240': 4
 };
 const HISTOGRAM_EPSILON = 1e-9;
+const MIN_MACD_CANDLES = 27;
 
 function normalizeEpochMs(raw) {
   const num = Number(raw || 0);
@@ -32,8 +33,21 @@ function sortCandlesAsc(candles) {
   );
 }
 
+function computeMacdSeries(candles, options = {}) {
+  const fn =
+    macdModule?.macdSeries ||
+    macdModule?.calculateMacdSeries ||
+    macdModule?.computeMacdSeries;
+
+  if (typeof fn === 'function') {
+    return fn(candles, options) || {};
+  }
+
+  return { histogram: [] };
+}
+
 function getCurrentAndPreviousHistogram(candles) {
-  if (!Array.isArray(candles) || candles.length < 27) {
+  if (!Array.isArray(candles) || candles.length < MIN_MACD_CANDLES) {
     return {
       currentHistogram: null,
       previousHistogram: null
@@ -42,7 +56,7 @@ function getCurrentAndPreviousHistogram(candles) {
 
   // histogram[length - 2] = prior closed candle MACD histogram
   // histogram[length - 1] = active candle MACD histogram at open price
-  const { histogram } = macdSeries(candles, {
+  const { histogram } = computeMacdSeries(candles, {
     useOpenForLastCandle: true
   });
 
@@ -241,5 +255,10 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
 
 module.exports = {
   evaluateMtfAlignment,
-  REQUIRED_MTF_TFS
+  REQUIRED_MTF_TFS,
+  TF_ORDER,
+  HISTOGRAM_EPSILON,
+  sortCandlesAsc,
+  getCurrentAndPreviousHistogram,
+  directionFromHistogram
 };
