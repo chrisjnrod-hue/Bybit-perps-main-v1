@@ -1,12 +1,8 @@
-const { macdSeries } = require('./macd');
+const config = require('../config');
+const macdModule = require('./macd');
+const { evaluateMtfAlignment, REQUIRED_MTF_TFS } = require('./mtfAlignment');
+const { getTradingViewRating } = require('./tradingviewRating');
 
-const REQUIRED_MTF_TFS = ['5', '15', '60', '240'];
-const TF_ORDER = {
-  '5': 1,
-  '15': 2,
-  '60': 3,
-  '240': 4
-};
 const HISTOGRAM_EPSILON = 1e-9;
 
 function normalizeEpochMs(raw) {
@@ -32,214 +28,307 @@ function sortCandlesAsc(candles) {
   );
 }
 
-function getCurrentAndPreviousHistogram(candles) {
-  if (!Array.isArray(candles) || candles.length < 27) {
-    return {
-      currentHistogram: null,
-      previousHistogram: null
-    };
+function computeMacdSeries(candles, options = {}) {
+  const fn =
+    macdModule?.macdSeries ||
+    macdModule?.calculateMacdSeries ||
+    macdModule?.computeMacdSeries;
+
+  if (typeof fn === 'function') {
+    return fn(candles, options) || {};
   }
 
-  // histogram[length - 2] = prior closed candle MACD histogram
-  // histogram[length - 1] = active candle MACD histogram at open price
-  const { histogram } = macdSeries(candles, {
-    useOpenForLastCandle: true
-  });
+  return { histogram: [] };
+}
 
-  if (!Array.isArray(histogram) || histogram.length < 2) {
-    return {
-      currentHistogram: null,
-      previousHistogram: null
-    };
+function calculateSma(values, period) {
+  if (!Array.isArray(values) || period <= 0 || values.length < period) {
+    return null;
   }
 
-  const prev = Number(histogram[histogram.length - 2]);
-  const curr = Number(histogram[histogram.length - 1]);
+  const slice = values.slice(-period);
+  let sum = 0;
 
-  return {
-    previousHistogram: Number.isFinite(prev) ? prev : null,
-    currentHistogram: Number.isFinite(curr) ? curr : null
-  };
+  for (const val of slice) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) return null;
+    sum += num;
+  }
+
+  return sum / period;
 }
 
-function getLastCandle(candles) {
-  if (!Array.isArray(candles) || candles.length === 0) return null;
-  return candles[candles.length - 1];
-}
+function detectDailyRootSignal(dailyCandles, { symbol = '', lastPrice = null } = {}) {
+  const sorted = sortCandlesAsc(dailyCandles);
+  if (sorted.length < 8) return null;
 
-function getLastCandleTime(candles) {
-  const last = getLastCandle(candles);
-  return getCandleTimestamp(last);
-}
+  const priorCandle = sorted[sorted.length - 2];
+  const currentCandle = sorted[sorted.length - 1];
 
-function getLastCandleOpen(candles) {
-  const last = getLastCandle(candles);
-  if (!last) return null;
+  const dailyCandleTime = getCandleTimestamp(currentCandle);
+  const openPrice = Number(currentCandle?.open ?? 0);
+  const referencePrice =
+    Number(lastPrice) > 0
+      ? Number(lastPrice)
+      : Number(currentCandle?.close ?? openPrice ?? 0);
 
-  const open = Number(last.open ?? 0);
-  return Number.isFinite(open) && open > 0 ? open : null;
-}
+  const priorClose = Number(priorCandle?.close ?? 0);
+  const priorOpen = Number(priorCandle?.open ?? 0);
+  const priorWasRed =
+    Number.isFinite(priorClose) &&
+    Number.isFinite(priorOpen) &&
+    priorClose < priorOpen;
 
-function directionFromHistogram(histogram) {
-  if (histogram === null) return 'neutral';
-  if (histogram > HISTOGRAM_EPSILON) return 'bullish';
-  if (histogram < -HISTOGRAM_EPSILON) return 'negative';
-  return 'neutral';
-}
+  const closesThroughPrior = sorted
+    .slice(0, -1)
+    .map((c) => Number(c.close))
+    .filter(Number.isFinite);
+  const closesThroughCurrent = [
+    ...closesThroughPrior,
+    Number.isFinite(referencePrice) && referencePrice > 0
+      ? referencePrice
+      : Number(currentCandle?.close)
+  ].filter(Number.isFinite);
 
-function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
-  const values = {};
-  const previousValues = {};
-  const histogramValues = {};
-  const previousHistogramValues = {};
-  const candleTimes = {};
-  const activeOpenPrices = {};
-  const flippedBullish = [];
-  const flipCandleTimes = {};
-  const flipOpenPrices = {};
+  const ma7Prior = calculateSma(closesThroughPrior, 7);
+  const ma7Current = calculateSma(closesThroughCurrent, 7);
 
-  const seenFlipKeys = new Set(
-    Array.isArray(previousSnapshot?.emittedFlipKeys)
-      ? previousSnapshot.emittedFlipKeys
-      : []
-  );
+  const openAndPriceAboveMa7 =
+    ma7Current !== null &&
+    openPrice > 0 &&
+    referencePrice > 0 &&
+    openPrice > ma7Current &&
+    referencePrice > ma7Current;
 
-  const prevSnapshotValues = previousSnapshot?.values || null;
+  let positiveFlip = false;
+  if (sorted.length >= 27) {
+    const { histogram } = computeMacdSeries(sorted, {
+      useOpenForLastCandle: true
+    });
 
-  for (const timeframe of REQUIRED_MTF_TFS) {
-    const candles = sortCandlesAsc(candlesByTf[timeframe]);
+    if (Array.isArray(histogram) && histogram.length >= 2) {
+      const prevHist = Number(histogram[histogram.length - 2]);
+      const currHist = Number(histogram[histogram.length - 1]);
 
-    const { currentHistogram, previousHistogram } =
-      getCurrentAndPreviousHistogram(candles);
-
-    const currentDirection = directionFromHistogram(currentHistogram);
-    const previousDirection = directionFromHistogram(previousHistogram);
-    const lastCandleTime = getLastCandleTime(candles);
-    const activeOpenPrice = getLastCandleOpen(candles);
-
-    values[timeframe] = currentDirection;
-    previousValues[timeframe] = previousDirection;
-    histogramValues[timeframe] = currentHistogram;
-    previousHistogramValues[timeframe] = previousHistogram;
-    candleTimes[timeframe] = lastCandleTime;
-    activeOpenPrices[timeframe] = activeOpenPrice;
-
-    // Guard against sub-epsilon floating-point noise around zero:
-    // prior closed MACD < -EPSILON and current candle at open > +EPSILON.
-    const strictCandleFlip =
-      previousHistogram !== null &&
-      previousHistogram < -HISTOGRAM_EPSILON &&
-      currentHistogram !== null &&
-      currentHistogram > HISTOGRAM_EPSILON &&
-      currentDirection === 'bullish' &&
-      lastCandleTime !== null &&
-      lastCandleTime > 0 &&
-      activeOpenPrice !== null &&
-      activeOpenPrice > 0;
-
-    if (strictCandleFlip) {
-      flippedBullish.push(timeframe);
-      flipCandleTimes[timeframe] = lastCandleTime;
-      flipOpenPrices[timeframe] = activeOpenPrice;
+      positiveFlip =
+        Number.isFinite(prevHist) &&
+        Number.isFinite(currHist) &&
+        prevHist < -HISTOGRAM_EPSILON &&
+        currHist > HISTOGRAM_EPSILON &&
+        (priorWasRed || prevHist < 0);
     }
   }
 
-  const bullishCount = REQUIRED_MTF_TFS.filter(
-    (timeframe) => values[timeframe] === 'bullish'
-  ).length;
-
-  const negativeCount = REQUIRED_MTF_TFS.filter(
-    (timeframe) => values[timeframe] === 'negative'
-  ).length;
-
-  const neutralCount = REQUIRED_MTF_TFS.filter(
-    (timeframe) => values[timeframe] === 'neutral'
-  ).length;
-
-  const aligned = bullishCount === REQUIRED_MTF_TFS.length;
-  const wasPreviouslyAligned = previousSnapshot?.aligned === true;
-
-  let status = 'mixed';
-
-  if (aligned) {
-    status = 'bullish';
-  } else if (negativeCount === REQUIRED_MTF_TFS.length) {
-    status = 'negative';
-  } else if (neutralCount === REQUIRED_MTF_TFS.length) {
-    status = 'neutral';
+  if (!positiveFlip && !openAndPriceAboveMa7) {
+    return null;
   }
 
-  const newlyBullishFlips = prevSnapshotValues
-    ? flippedBullish.filter((tf) => prevSnapshotValues[tf] !== 'bullish')
-    : flippedBullish;
-
-  const baseFlipTfs =
-    newlyBullishFlips.length > 0 ? newlyBullishFlips : flippedBullish;
-
-  const allStrictCandidates = baseFlipTfs
-    .filter((timeframe) => values[timeframe] === 'bullish')
-    .map((timeframe) => ({
-      timeframe,
-      candleTime: flipCandleTimes[timeframe],
-      openPrice: flipOpenPrices[timeframe],
-      flipKey: `${timeframe}:${flipCandleTimes[timeframe]}`
-    }))
-    .sort((a, b) => {
-      if ((b.candleTime || 0) !== (a.candleTime || 0)) {
-        return (b.candleTime || 0) - (a.candleTime || 0);
-      }
-
-      return (TF_ORDER[b.timeframe] || 0) - (TF_ORDER[a.timeframe] || 0);
-    });
-
-  const unseenCandidates = allStrictCandidates.filter(
-    (item) => !seenFlipKeys.has(item.flipKey)
-  );
-
-  const activeCandidates =
-    unseenCandidates.length > 0 ? unseenCandidates : allStrictCandidates;
-
-  const completingFlips = activeCandidates.map((item) => item.timeframe);
-  const latestFlippedBullish = activeCandidates[0] || null;
-
-  const alignmentFlip =
-    aligned &&
-    !wasPreviouslyAligned &&
-    unseenCandidates.length > 0;
-
-  const nextEmittedFlipKeys = new Set(seenFlipKeys);
-  for (const item of allStrictCandidates) {
-    nextEmittedFlipKeys.add(item.flipKey);
+  const reasons = [];
+  if (positiveFlip) {
+    reasons.push('1D MACD histogram flipped positive at open');
+  }
+  if (openAndPriceAboveMa7) {
+    reasons.push('1D open and price above 7MA');
   }
 
   return {
-    status,
-    values,
-    previousValues,
-    histogramValues,
-    previousHistogramValues,
-    candleTimes,
-    activeOpenPrices,
-    aligned,
-    alignmentFlip,
-    flippedBullish,
-    completingFlips,
-    flipCandleTimes,
-    flipOpenPrices,
-    latestFlippedBullishTimeframe:
-      latestFlippedBullish?.timeframe || null,
-    latestFlipCandleTime:
-      latestFlippedBullish?.candleTime || null,
-    latestFlipOpenPrice:
-      latestFlippedBullish?.openPrice || null,
-    emittedFlipKeys: [...nextEmittedFlipKeys],
-    bullish: bullishCount,
-    negative: negativeCount,
-    neutral: neutralCount
+    symbol,
+    timeframe: 'D',
+    dailyCandleTime,
+    positiveFlip,
+    openAndPriceAboveMa7,
+    ma7Current,
+    ma7Prior,
+    openPrice,
+    currentPrice: referencePrice,
+    reason: reasons.join(' + ')
+  };
+}
+
+function evaluateLiquidity(marketData = {}) {
+  const minVolume24hUsd = Number(config.MIN_VOLUME_24H_USD || 0);
+  const maxSpreadPct = Number(config.MAX_SPREAD_PCT || 100);
+  const minDepthUsd = Number(config.MIN_TOP_OF_BOOK_DEPTH_USD || 0);
+
+  const volume24hUsd = Number(marketData.volume24hUsd || 0);
+  const spreadPct = Number(marketData.spreadPct ?? 0);
+  const depthUsd = Number(marketData.topOfBookDepthUsd || 0);
+
+  const volumeOk = minVolume24hUsd <= 0 || volume24hUsd >= minVolume24hUsd;
+  const spreadOk = maxSpreadPct <= 0 || spreadPct <= maxSpreadPct;
+  const depthOk = minDepthUsd <= 0 || depthUsd >= minDepthUsd;
+
+  return {
+    valid: volumeOk && spreadOk && depthOk,
+    volumeOk,
+    spreadOk,
+    depthOk
+  };
+}
+
+async function resolveTradingViewScore(symbol) {
+  if (typeof getTradingViewRating !== 'function') {
+    return {
+      tvScore: null,
+      tvScorePercent: null,
+      tvScoreLabel: 'N/A',
+      tvScoreAvailable: false
+    };
+  }
+
+  try {
+    const rating = await getTradingViewRating(symbol);
+    if (!rating || typeof rating !== 'object') {
+      return {
+        tvScore: null,
+        tvScorePercent: null,
+        tvScoreLabel: 'N/A',
+        tvScoreAvailable: false
+      };
+    }
+
+    const available = Boolean(rating.available);
+    const score = Number.isFinite(Number(rating.score))
+      ? Number(rating.score)
+      : null;
+    const percent = Number.isFinite(Number(rating.percent))
+      ? Number(rating.percent)
+      : score !== null
+      ? Number((((score + 1) / 2) * 100).toFixed(1))
+      : null;
+
+    return {
+      tvScore: score,
+      tvScorePercent: percent,
+      tvScoreLabel: rating.label || (available ? 'Neutral' : 'N/A'),
+      tvScoreAvailable: available
+    };
+  } catch (_) {
+    return {
+      tvScore: null,
+      tvScorePercent: null,
+      tvScoreLabel: 'N/A',
+      tvScoreAvailable: false
+    };
+  }
+}
+
+function computeCustomScore({ mtf, dailyRoot, liquidity }) {
+  const mtfRatio =
+    REQUIRED_MTF_TFS.length > 0
+      ? Number(mtf.bullish || 0) / REQUIRED_MTF_TFS.length
+      : 0;
+
+  let score = Math.round(mtfRatio * 60);
+  if (dailyRoot) score += 20;
+  if (dailyRoot?.positiveFlip) score += 10;
+  if (dailyRoot?.openAndPriceAboveMa7) score += 10;
+  if (!liquidity?.valid) score = Math.max(0, score - 25);
+
+  let label = 'Weak';
+  if (score >= 85) label = 'Strong';
+  else if (score >= 65) label = 'Moderate';
+  else if (score >= 40) label = 'Developing';
+
+  return {
+    customScore: score,
+    customScoreLabel: label
+  };
+}
+
+async function evaluateSignal(
+  symbol,
+  candlesByTf = {},
+  marketData = {},
+  options = {}
+) {
+  const {
+    monitorActiveRoot = false,
+    activeRootDailyCandleTime = null,
+    activeRootReason = null,
+    previousMtfSnapshot = null
+  } = options;
+
+  const dailyCandles = sortCandlesAsc(candlesByTf.D);
+  const latestDailyCandle =
+    dailyCandles.length > 0 ? dailyCandles[dailyCandles.length - 1] : null;
+
+  const dailyCandleTime =
+    Number(activeRootDailyCandleTime || 0) ||
+    getCandleTimestamp(latestDailyCandle) ||
+    null;
+
+  const currentPrice = Number(
+    marketData?.lastPrice ||
+      latestDailyCandle?.close ||
+      latestDailyCandle?.open ||
+      0
+  );
+
+  const detectedDailyRoot = detectDailyRootSignal(dailyCandles, {
+    symbol,
+    lastPrice: currentPrice
+  });
+
+  const hasActiveRoot = Boolean(
+    detectedDailyRoot || (monitorActiveRoot && dailyCandleTime)
+  );
+
+  const mtf = evaluateMtfAlignment(candlesByTf, previousMtfSnapshot);
+  const liquidity = evaluateLiquidity(marketData);
+  const tv = await resolveTradingViewScore(symbol);
+  const { customScore, customScoreLabel } = computeCustomScore({
+    mtf,
+    dailyRoot: detectedDailyRoot,
+    liquidity
+  });
+
+  const canAccept =
+    hasActiveRoot &&
+    mtf.aligned === true &&
+    mtf.status === 'bullish' &&
+    liquidity.valid === true;
+
+  const decision = canAccept ? 'accept' : 'monitor';
+
+  const reason =
+    detectedDailyRoot?.reason ||
+    activeRootReason ||
+    (mtf.aligned
+      ? 'MTF aligned bullish'
+      : `Monitoring MTF (${mtf.bullish}/${REQUIRED_MTF_TFS.length} bullish)`);
+
+  return {
+    symbol,
+    timeframe: 'D',
+    dailyCandleTime,
+    price: currentPrice > 0 ? currentPrice : null,
+    decision,
+    reason,
+    hasActiveRoot,
+    dailyRoot: detectedDailyRoot,
+    customScore,
+    customScoreLabel,
+    tvScore: tv.tvScore,
+    tvScorePercent: tv.tvScorePercent,
+    tvScoreLabel: tv.tvScoreLabel,
+    tvScoreAvailable: tv.tvScoreAvailable,
+    mtfStatus: mtf.status,
+    mtfValues: mtf.values,
+    mtfAligned: mtf.aligned,
+    mtfAlignmentFlip: mtf.alignmentFlip,
+    mtfFlippedBullish: mtf.flippedBullish,
+    mtfCompletingFlips: mtf.completingFlips,
+    mtfLatestFlippedBullish: mtf.latestFlippedBullishTimeframe,
+    mtfLatestFlipCandleTime: mtf.latestFlipCandleTime,
+    mtfLatestFlipOpenPrice: mtf.latestFlipOpenPrice,
+    liquidity
   };
 }
 
 module.exports = {
+  evaluateSignal,
+  detectDailyRootSignal,
   evaluateMtfAlignment,
   REQUIRED_MTF_TFS
 };
