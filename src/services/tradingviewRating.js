@@ -1,6 +1,9 @@
 const config = require('../config');
 
 const ratingCache = new Map();
+let lastRequestAt = 0;
+let queueTail = Promise.resolve();
+let blockedUntil = 0;
 
 function labelForScore(score) {
   if (score >= 0.5) return 'Strong Buy';
@@ -47,6 +50,32 @@ function buildTickerCandidates(cleanSymbol) {
   ];
 }
 
+function enqueueThrottledRequest(taskFn) {
+  const minIntervalMs = Math.max(
+    100,
+    Number(config.TRADINGVIEW_MIN_REQUEST_INTERVAL_MS || 350)
+  );
+
+  const run = async () => {
+    const now = Date.now();
+    if (now < blockedUntil) {
+      throw new Error('HTTP 403 backoff active');
+    }
+
+    const waitMs = Math.max(0, lastRequestAt + minIntervalMs - now);
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+
+    lastRequestAt = Date.now();
+    return taskFn();
+  };
+
+  const next = queueTail.then(run, run);
+  queueTail = next.catch(() => {});
+  return next;
+}
+
 async function queryTradingViewScanner(tickers, intervalSuffix) {
   const recommendField = `Recommend.All${intervalSuffix}`;
   const endpoint =
@@ -56,48 +85,62 @@ async function queryTradingViewScanner(tickers, intervalSuffix) {
     1000,
     Number(config.TRADINGVIEW_RATING_TIMEOUT_MS || 5000)
   );
+  const backoffMs = Math.max(
+    10000,
+    Number(config.TRADINGVIEW_403_BACKOFF_MS || 5 * 60 * 1000)
+  );
 
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  return enqueueThrottledRequest(async () => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
-  try {
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'Mozilla/5.0'
-      },
-      body: JSON.stringify({
-        symbols: {
-          tickers,
-          query: { types: [] }
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Origin': 'https://www.tradingview.com',
+          'Referer': 'https://www.tradingview.com/',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
         },
-        columns: [recommendField]
-      }),
-      signal: controller.signal
-    });
+        body: JSON.stringify({
+          symbols: {
+            tickers,
+            query: { types: [] }
+          },
+          columns: [recommendField]
+        }),
+        signal: controller.signal
+      });
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-
-    const payload = await response.json();
-    const rows = Array.isArray(payload?.data) ? payload.data : [];
-
-    for (const ticker of tickers) {
-      const match = rows.find(
-        (row) => String(row?.s || '').toUpperCase() === ticker.toUpperCase()
-      );
-      const val = match?.d?.[0];
-      if (typeof val === 'number' && Number.isFinite(val)) {
-        return Math.max(-1, Math.min(1, val));
+      if (response.status === 403) {
+        blockedUntil = Date.now() + backoffMs;
+        throw new Error('HTTP 403');
       }
-    }
 
-    return null;
-  } finally {
-    clearTimeout(timeout);
-  }
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      const payload = await response.json();
+      const rows = Array.isArray(payload?.data) ? payload.data : [];
+
+      for (const ticker of tickers) {
+        const match = rows.find(
+          (row) => String(row?.s || '').toUpperCase() === ticker.toUpperCase()
+        );
+        const val = match?.d?.[0];
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          return Math.max(-1, Math.min(1, val));
+        }
+      }
+
+      return null;
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
 }
 
 async function getTradingViewRating(symbol) {
@@ -133,6 +176,16 @@ async function getTradingViewRating(symbol) {
     return cached.rating;
   }
 
+  if (Date.now() < blockedUntil) {
+    return {
+      available: false,
+      score: null,
+      percent: null,
+      label: 'N/A',
+      source: 'TradingView'
+    };
+  }
+
   const intervalSuffix = mapIntervalSuffix(
     config.TRADINGVIEW_RATING_INTERVAL || '1D'
   );
@@ -141,7 +194,7 @@ async function getTradingViewRating(symbol) {
   try {
     let score = await queryTradingViewScanner(tickers, intervalSuffix);
 
-    if (score === null) {
+    if (score === null && Date.now() >= blockedUntil) {
       await new Promise((resolve) => setTimeout(resolve, 150));
       score = await queryTradingViewScanner(tickers, intervalSuffix);
     }
