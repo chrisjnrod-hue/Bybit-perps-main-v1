@@ -1,5 +1,22 @@
 const config = require('../config');
 const bybitWs = require('./bybitWs');
+const {
+  fetchOrderBook,
+  fetchTicker,
+  fetchFundingRate
+} = require('./bybitRest');
+
+const lastGoodSnapshotBySymbol = new Map();
+const restFallbackCooldownBySymbol = new Map();
+
+const REST_FALLBACK_COOLDOWN_MS = Math.max(
+  1000,
+  Number(config.MARKET_REST_FALLBACK_COOLDOWN_MS || 5000)
+);
+const GOOD_SNAPSHOT_MAX_AGE_MS = Math.max(
+  5000,
+  Number(config.GOOD_MARKET_SNAPSHOT_MAX_AGE_MS || 5 * 60 * 1000)
+);
 
 function calculateMarketData(symbol, snapshot = {}) {
   const bids = Array.isArray(snapshot.bids) ? snapshot.bids : [];
@@ -19,14 +36,22 @@ function calculateMarketData(symbol, snapshot = {}) {
     askDepthUsd += Number(price || 0) * Number(quantity || 0);
   }
 
-  const spreadPct = bestBid > 0 && bestAsk > 0
-    ? ((bestAsk - bestBid) / bestBid) * 100
-    : 0;
+  const spreadPct =
+    bestBid > 0 && bestAsk > 0
+      ? ((bestAsk - bestBid) / bestBid) * 100
+      : 0;
+
+  const rawLastPrice = Number(snapshot.lastPrice || snapshot.last || 0);
+  const derivedMidPrice =
+    bestBid > 0 && bestAsk > 0 ? (bestBid + bestAsk) / 2 : bestBid || bestAsk || 0;
+  const lastPrice = rawLastPrice > 0 ? rawLastPrice : derivedMidPrice;
 
   return {
     symbol,
-    lastPrice: Number(snapshot.lastPrice || 0),
-    volume24hUsd: Number(snapshot.volume24hUsd || 0),
+    lastPrice,
+    volume24hUsd: Number(
+      snapshot.volume24hUsd ?? snapshot.turnover24h ?? 0
+    ),
     spreadPct,
     bestBid,
     bestAsk,
@@ -38,32 +63,169 @@ function calculateMarketData(symbol, snapshot = {}) {
   };
 }
 
-async function buildMarketData(symbol) {
-  if (config.USE_WS) {
-    return calculateMarketData(symbol, bybitWs.getMarketSnapshot(symbol));
+function needsRestBackfill(data) {
+  if (!data) return true;
+  const hasVolume = Number(data.volume24hUsd || 0) > 0;
+  const hasSpread = Number(data.spreadPct || 0) > 0;
+  const hasPrice = Number(data.lastPrice || 0) > 0;
+  return !hasVolume || !hasSpread || !hasPrice;
+}
+
+function applyLastGoodFallback(symbol, current) {
+  const now = Date.now();
+  const prevEntry = lastGoodSnapshotBySymbol.get(symbol);
+  const prev =
+    prevEntry && now - prevEntry.updatedAt <= GOOD_SNAPSHOT_MAX_AGE_MS
+      ? prevEntry.data
+      : null;
+
+  const lastPrice =
+    Number(current?.lastPrice || 0) > 0
+      ? Number(current.lastPrice)
+      : Number(prev?.lastPrice || 0);
+
+  const volume24hUsd =
+    Number(current?.volume24hUsd || 0) > 0
+      ? Number(current.volume24hUsd)
+      : Number(prev?.volume24hUsd || 0);
+
+  const spreadPct =
+    Number(current?.spreadPct || 0) > 0
+      ? Number(current.spreadPct)
+      : Number(prev?.spreadPct || 0);
+
+  const bestBid =
+    Number(current?.bestBid || 0) > 0
+      ? Number(current.bestBid)
+      : Number(prev?.bestBid || 0);
+
+  const bestAsk =
+    Number(current?.bestAsk || 0) > 0
+      ? Number(current.bestAsk)
+      : Number(prev?.bestAsk || 0);
+
+  const bidDepthUsd =
+    Number(current?.bidDepthUsd || 0) > 0
+      ? Number(current.bidDepthUsd)
+      : Number(prev?.bidDepthUsd || 0);
+
+  const askDepthUsd =
+    Number(current?.askDepthUsd || 0) > 0
+      ? Number(current.askDepthUsd)
+      : Number(prev?.askDepthUsd || 0);
+
+  const topOfBookDepthUsd =
+    Number(current?.topOfBookDepthUsd || 0) > 0
+      ? Number(current.topOfBookDepthUsd)
+      : Math.min(bidDepthUsd, askDepthUsd);
+
+  const fundingRate =
+    Number.isFinite(Number(current?.fundingRate)) &&
+    Number(current?.fundingRate) !== 0
+      ? Number(current.fundingRate)
+      : Number(prev?.fundingRate || 0);
+
+  const merged = {
+    ...(prev || {}),
+    ...(current || {}),
+    symbol,
+    lastPrice,
+    volume24hUsd,
+    spreadPct,
+    bestBid,
+    bestAsk,
+    bidDepthUsd,
+    askDepthUsd,
+    topOfBookDepthUsd,
+    fundingRate,
+    fundingTime: current?.fundingTime ?? prev?.fundingTime ?? null
+  };
+
+  if (lastPrice > 0 && (volume24hUsd > 0 || spreadPct > 0)) {
+    lastGoodSnapshotBySymbol.set(symbol, {
+      updatedAt: now,
+      data: merged
+    });
   }
 
-  // REST market-data fallback is used only when WS is disabled.
-  const {
-    fetchOrderBook,
-    fetchTicker,
-    fetchFundingRate
-  } = require('./bybitRest');
+  return merged;
+}
 
-  const [orderBook, ticker, funding] = await Promise.all([
-    fetchOrderBook(symbol, 25),
-    fetchTicker(symbol),
-    fetchFundingRate(symbol)
-  ]);
+async function fetchRestSnapshot(symbol, { includeFunding = true } = {}) {
+  const tasks = [
+    fetchOrderBook(symbol, 25).catch(() => null),
+    fetchTicker(symbol).catch(() => null)
+  ];
 
-  return calculateMarketData(symbol, {
+  if (includeFunding) {
+    tasks.push(fetchFundingRate(symbol).catch(() => null));
+  }
+
+  const [orderBook, ticker, funding] = await Promise.all(tasks);
+
+  return {
     bids: Array.isArray(orderBook?.bids) ? orderBook.bids : [],
     asks: Array.isArray(orderBook?.asks) ? orderBook.asks : [],
     lastPrice: Number(ticker?.lastPrice || ticker?.last || 0),
-    volume24hUsd: Number(ticker?.turnover24h || ticker?.volume24hUsd || 0),
+    volume24hUsd: Number(
+      ticker?.turnover24h || ticker?.volume24hUsd || ticker?.volume24h || 0
+    ),
     fundingRate: Number(funding?.fundingRate || 0),
     fundingTime: funding?.fundingTime || null
-  });
+  };
+}
+
+async function buildMarketData(symbol) {
+  if (config.USE_WS) {
+    const wsSnap =
+      typeof bybitWs.getMarketSnapshot === 'function'
+        ? bybitWs.getMarketSnapshot(symbol)
+        : {};
+    let calculated = calculateMarketData(symbol, wsSnap);
+
+    if (needsRestBackfill(calculated)) {
+      const now = Date.now();
+      const nextAllowedAt = restFallbackCooldownBySymbol.get(symbol) || 0;
+
+      if (now >= nextAllowedAt) {
+        restFallbackCooldownBySymbol.set(
+          symbol,
+          now + REST_FALLBACK_COOLDOWN_MS
+        );
+        const restSnap = await fetchRestSnapshot(symbol, {
+          includeFunding: false
+        });
+        const restCalculated = calculateMarketData(symbol, restSnap);
+
+        calculated = calculateMarketData(symbol, {
+          bids:
+            calculated.bestBid > 0 && calculated.bestAsk > 0
+              ? wsSnap?.bids
+              : restSnap.bids,
+          asks:
+            calculated.bestBid > 0 && calculated.bestAsk > 0
+              ? wsSnap?.asks
+              : restSnap.asks,
+          lastPrice:
+            calculated.lastPrice > 0
+              ? calculated.lastPrice
+              : restCalculated.lastPrice,
+          volume24hUsd:
+            calculated.volume24hUsd > 0
+              ? calculated.volume24hUsd
+              : restCalculated.volume24hUsd,
+          fundingRate: calculated.fundingRate || restCalculated.fundingRate,
+          fundingTime: calculated.fundingTime || restCalculated.fundingTime
+        });
+      }
+    }
+
+    return applyLastGoodFallback(symbol, calculated);
+  }
+
+  // REST market-data fallback is used when WS is disabled.
+  const restSnap = await fetchRestSnapshot(symbol, { includeFunding: true });
+  return applyLastGoodFallback(symbol, calculateMarketData(symbol, restSnap));
 }
 
 function liquidityScoreFromMarketData(
@@ -71,7 +233,8 @@ function liquidityScoreFromMarketData(
   accountEquityUsd = 10000,
   targetPositionFrac = 0.01
 ) {
-  const targetUsd = Number(accountEquityUsd || 0) * Number(targetPositionFrac || 0.01);
+  const targetUsd =
+    Number(accountEquityUsd || 0) * Number(targetPositionFrac || 0.01);
   const spreadPct = Number(marketData?.spreadPct || 0);
   const depth = Number(marketData?.topOfBookDepthUsd || 0);
   const volume24h = Number(marketData?.volume24hUsd || 0);
@@ -90,10 +253,12 @@ async function evaluateLiquidityGate(
   targetPositionFrac = 0.01
 ) {
   const marketData = await buildMarketData(symbol);
-  const targetUsd = Number(accountEquityUsd || 0) * Number(targetPositionFrac || 0.01);
+  const targetUsd =
+    Number(accountEquityUsd || 0) * Number(targetPositionFrac || 0.01);
 
   const valid =
-    Number(marketData.spreadPct || 0) <= Number(config.SPREAD_PERCENT || 0.05) &&
+    Number(marketData.spreadPct || 0) <=
+      Number(config.SPREAD_PERCENT || 0.05) &&
     Number(marketData.topOfBookDepthUsd || 0) >= targetUsd &&
     Number(marketData.volume24hUsd || 0) >= targetUsd * 2;
 
