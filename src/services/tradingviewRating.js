@@ -1,6 +1,7 @@
 const config = require('../config');
 
 const ratingCache = new Map();
+const fallbackCache = new Map();
 
 function labelForScore(score) {
   if (score >= 0.5) return 'Strong Buy';
@@ -26,6 +27,26 @@ function mapIntervalSuffix(interval) {
   if (raw === '15M' || raw === '15') return '|15';
   if (raw === '5M' || raw === '5') return '|5';
   return '';
+}
+
+function buildTickerCandidates(cleanSymbol) {
+  if (cleanSymbol.includes(':')) {
+    return [cleanSymbol];
+  }
+
+  const baseSymbol = cleanSymbol.endsWith('.P')
+    ? cleanSymbol.slice(0, -2)
+    : cleanSymbol;
+
+  const candidates = [
+    `BYBIT:${baseSymbol}.P`,
+    `BYBIT:${baseSymbol}`,
+    `BINANCE:${baseSymbol}.P`,
+    `BINANCE:${baseSymbol}`,
+    `OKX:${baseSymbol}`
+  ];
+
+  return [...new Set(candidates)];
 }
 
 async function queryTradingViewScanner(tickers, intervalSuffix) {
@@ -81,6 +102,20 @@ async function queryTradingViewScanner(tickers, intervalSuffix) {
   }
 }
 
+function getFallbackRating(cleanSymbol, cacheMs) {
+  const fallbackMs = Math.max(
+    cacheMs,
+    Number(config.TRADINGVIEW_FALLBACK_CACHE_MS || 10 * 60 * 1000)
+  );
+  const entry = fallbackCache.get(cleanSymbol);
+
+  if (entry && Date.now() - entry.timestamp <= fallbackMs) {
+    return entry.rating;
+  }
+
+  return null;
+}
+
 async function getTradingViewRating(symbol) {
   const cleanSymbol = String(symbol || '').trim().toUpperCase();
 
@@ -114,22 +149,25 @@ async function getTradingViewRating(symbol) {
     return cached.rating;
   }
 
+  const intervalSuffix = mapIntervalSuffix(
+    config.TRADINGVIEW_RATING_INTERVAL || '1D'
+  );
+  const tickers = buildTickerCandidates(cleanSymbol);
+
   try {
-    const intervalSuffix = mapIntervalSuffix(
-      config.TRADINGVIEW_RATING_INTERVAL || '1D'
-    );
-
-    const tickers = cleanSymbol.includes(':')
-      ? [cleanSymbol]
-      : [
-          `BYBIT:${cleanSymbol}.P`,
-          `BYBIT:${cleanSymbol}`,
-          `BINANCE:${cleanSymbol}`
-        ];
-
-    const score = await queryTradingViewScanner(tickers, intervalSuffix);
+    let score = await queryTradingViewScanner(tickers, intervalSuffix);
 
     if (score === null) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      score = await queryTradingViewScanner(tickers, intervalSuffix);
+    }
+
+    if (score === null) {
+      const fallback = getFallbackRating(cleanSymbol, cacheMs);
+      if (fallback) {
+        return fallback;
+      }
+
       console.warn(
         `[tradingviewRating] No Recommend.All data returned for ${tickers.join(', ')}`
       );
@@ -150,13 +188,52 @@ async function getTradingViewRating(symbol) {
       source: 'TradingView'
     };
 
+    const now = Date.now();
     ratingCache.set(cleanSymbol, {
-      timestamp: Date.now(),
+      timestamp: now,
+      rating
+    });
+    fallbackCache.set(cleanSymbol, {
+      timestamp: now,
       rating
     });
 
     return rating;
   } catch (error) {
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const retryScore = await queryTradingViewScanner(tickers, intervalSuffix);
+
+      if (retryScore !== null) {
+        const rating = {
+          available: true,
+          score: Number(retryScore.toFixed(4)),
+          percent: Number((((retryScore + 1) / 2) * 100).toFixed(1)),
+          label: labelForScore(retryScore),
+          source: 'TradingView'
+        };
+
+        const now = Date.now();
+        ratingCache.set(cleanSymbol, {
+          timestamp: now,
+          rating
+        });
+        fallbackCache.set(cleanSymbol, {
+          timestamp: now,
+          rating
+        });
+
+        return rating;
+      }
+    } catch (_) {
+      // Fall through to fallback cache or N/A response.
+    }
+
+    const fallback = getFallbackRating(cleanSymbol, cacheMs);
+    if (fallback) {
+      return fallback;
+    }
+
     console.error(
       `[tradingviewRating] Scanner request failed for ${cleanSymbol}:`,
       error.message
