@@ -22,6 +22,12 @@ const CONFIG = {
   apiKey: process.env.BYBIT_API_KEY || userConfig.BYBIT_API_KEY || '',
   apiSecret:
     process.env.BYBIT_API_SECRET || userConfig.BYBIT_API_SECRET || '',
+  fallbackEquityUsd: Number(
+    process.env.FALLBACK_ACCOUNT_EQUITY_USD ??
+      userConfig.FALLBACK_ACCOUNT_EQUITY_USD ??
+      userConfig.DEFAULT_ACCOUNT_EQUITY_USD ??
+      1000
+  ),
   accountType: userConfig.accountType || 'UNIFIED',
   category: userConfig.category || 'linear',
 
@@ -61,10 +67,21 @@ function signRequest(timestamp, apiKey, secret, queryString) {
 }
 
 /**
- * 1. Fetches live total equity and USDT balances from Bybit Unified Account
+ * 1. Fetches live total equity and USDT balances from Bybit Unified Account,
+ * or falls back to configured fallbackEquityUsd when API keys are omitted.
  */
 async function getAccountEquity(accountType = CONFIG.accountType) {
   if (!CONFIG.apiKey || !CONFIG.apiSecret) {
+    const fallbackEquity = Number(CONFIG.fallbackEquityUsd);
+    if (Number.isFinite(fallbackEquity) && fallbackEquity > 0) {
+      return {
+        totalEquityUsd: fallbackEquity,
+        walletBalanceUsd: fallbackEquity,
+        availableBalanceUsd: fallbackEquity,
+        source: 'fallback'
+      };
+    }
+
     throw new Error(
       'Missing BYBIT_API_KEY or BYBIT_API_SECRET environment variables.'
     );
@@ -114,7 +131,8 @@ async function getAccountEquity(accountType = CONFIG.accountType) {
   return {
     totalEquityUsd: totalEquity,
     walletBalanceUsd: Number(usdtCoin.walletBalance || totalEquity),
-    availableBalanceUsd: Number(usdtCoin.availableToWithdraw || totalEquity)
+    availableBalanceUsd: Number(usdtCoin.availableToWithdraw || totalEquity),
+    source: 'bybit'
   };
 }
 
@@ -147,7 +165,7 @@ function checkLiquidity(symbolInfo = {}, targetPositionUsd = 0) {
 }
 
 /**
- * 3. Market-Wide Scanner: Fetches live equity once and screens all USDT pairs
+ * 3. Market-Wide Scanner: Fetches equity once and screens all USDT pairs
  */
 async function scanLiquidSymbols(
   category = CONFIG.category,
@@ -303,7 +321,7 @@ async function analyzeOrderBook(
 }
 
 /**
- * 5. Core Pre-Trade Evaluator: Combines Live Equity Scaling + 50-Level Depth Guards
+ * 5. Core Pre-Trade Evaluator: Combines Equity Scaling + 50-Level Depth Guards
  */
 async function evaluateAndSizeTrade(symbol, side = 'Buy') {
   if (currentOpenTrades >= CONFIG.maxNumberOfOpenTrades) {
@@ -315,7 +333,7 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy') {
   }
 
   try {
-    // Step 1: Fetch live equity and compute risk-adjusted target size
+    // Step 1: Fetch equity (live or fallback) and compute risk-adjusted target size
     const { totalEquityUsd } = await getAccountEquity();
     const riskAmountUsd = totalEquityUsd * CONFIG.riskPercentage;
     const rawPositionNotional = riskAmountUsd / CONFIG.stopLossPercentage;
