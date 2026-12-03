@@ -24,6 +24,11 @@ const TV_RATING_CACHE_TTL_MS = Math.max(
   Number(config.TV_RATING_CACHE_TTL_MS || 60000)
 );
 
+const TV_UNAVAILABLE_COOLDOWN_MS = Math.max(
+  5000,
+  Number(config.TV_UNAVAILABLE_COOLDOWN_MS || 30000)
+);
+
 let cachedEquity = {
   totalEquityUsd: null,
   fetchedAt: 0,
@@ -207,6 +212,15 @@ function normalizeTvRating(raw) {
   };
 }
 
+function unavailableTvRating(label = 'N/A') {
+  return {
+    available: false,
+    score: null,
+    percent: null,
+    label
+  };
+}
+
 async function getTvRatingSafe(symbol, dailyCandleTime = null) {
   const now = Date.now();
   const cached = tvRatingCacheBySymbol.get(symbol);
@@ -220,6 +234,14 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
     return cached.rating;
   }
 
+  if (
+    cached &&
+    cached.unavailableUntil &&
+    now < cached.unavailableUntil
+  ) {
+    return cached.rating || unavailableTvRating('N/A');
+  }
+
   try {
     const raw = await getTradingViewRating(symbol);
     const valid = normalizeTvRating(raw);
@@ -228,7 +250,8 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
       tvRatingCacheBySymbol.set(symbol, {
         dailyCandleTime,
         rating: valid,
-        fetchedAt: now
+        fetchedAt: now,
+        unavailableUntil: 0
       });
       return valid;
     }
@@ -237,12 +260,15 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
       return cached.rating;
     }
 
-    return {
-      available: false,
-      score: null,
-      percent: null,
-      label: 'N/A'
-    };
+    const fallback = unavailableTvRating(raw?.label || 'N/A');
+    tvRatingCacheBySymbol.set(symbol, {
+      dailyCandleTime,
+      rating: fallback,
+      fetchedAt: now,
+      unavailableUntil: now + TV_UNAVAILABLE_COOLDOWN_MS
+    });
+
+    return fallback;
   } catch (error) {
     console.warn(
       `[signalManager] TradingView rating lookup skipped for ${symbol}: ${error.message}`
@@ -252,12 +278,15 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
       return cached.rating;
     }
 
-    return {
-      available: false,
-      score: null,
-      percent: null,
-      label: 'N/A'
-    };
+    const fallback = unavailableTvRating('N/A');
+    tvRatingCacheBySymbol.set(symbol, {
+      dailyCandleTime,
+      rating: fallback,
+      fetchedAt: now,
+      unavailableUntil: now + TV_UNAVAILABLE_COOLDOWN_MS
+    });
+
+    return fallback;
   }
 }
 
@@ -401,6 +430,7 @@ async function evaluateSignal(
         : null,
     tvScoreLabel: tvAvailable ? tvRating.label || 'unrated' : 'N/A',
     tvScoreAvailable: tvAvailable,
+    tvScoreStatus: tvAvailable ? 'available' : 'unavailable',
 
     mtfStatus: mtf.status,
     mtfValues: mtf.values,
