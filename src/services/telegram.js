@@ -7,6 +7,16 @@ function buildRequestUrl() {
   return `https://api.telegram.org/bot${config.TELEGRAM_BOT_TOKEN}/sendMessage`;
 }
 
+function pruneExpiredDedupe(now, ttlMs) {
+  if (telegramDedupe.size <= 1000) return;
+
+  for (const [key, timestamp] of telegramDedupe.entries()) {
+    if (now - timestamp >= ttlMs) {
+      telegramDedupe.delete(key);
+    }
+  }
+}
+
 async function sendTelegramMessage(text, options = {}) {
   const {
     dedupeKey = null,
@@ -14,15 +24,20 @@ async function sendTelegramMessage(text, options = {}) {
   } = options;
 
   if (!config.TELEGRAM_BOT_TOKEN || !config.TELEGRAM_CHAT_ID) {
-    console.warn('[telegram] Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID; skipping send.');
+    console.warn(
+      '[telegram] Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID; skipping send.'
+    );
     return null;
   }
 
+  const effectiveTtl = Math.max(1000, Number(ttlMs) || 60 * 1000);
+  const now = Date.now();
+  pruneExpiredDedupe(now, effectiveTtl);
+
   if (dedupeKey) {
-    const now = Date.now();
     const lastAt = telegramDedupe.get(dedupeKey);
 
-    if (lastAt && now - lastAt < ttlMs) {
+    if (lastAt && now - lastAt < effectiveTtl) {
       return null;
     }
   }
