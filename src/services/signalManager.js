@@ -35,6 +35,12 @@ let cachedEquity = {
   inFlight: null
 };
 
+function normalizeEpochMs(raw) {
+  const num = Number(raw || 0);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return num < 1e12 ? num * 1000 : num;
+}
+
 async function getCachedAccountEquity() {
   const now = Date.now();
   if (
@@ -67,12 +73,13 @@ async function getCachedAccountEquity() {
 }
 
 function getCandleTimestamp(candle) {
-  return Number(
-    candle?.open_time ??
-      candle?.start ??
-      candle?.t ??
-      candle?.timestamp ??
-      0
+  return (
+    normalizeEpochMs(
+      candle?.open_time ??
+        candle?.start ??
+        candle?.t ??
+        candle?.timestamp
+    ) || 0
   );
 }
 
@@ -223,12 +230,13 @@ function unavailableTvRating(label = 'N/A') {
 
 async function getTvRatingSafe(symbol, dailyCandleTime = null) {
   const now = Date.now();
+  const normalizedCandleTime = normalizeEpochMs(dailyCandleTime);
   const cached = tvRatingCacheBySymbol.get(symbol);
 
   if (
     cached &&
     cached.rating &&
-    cached.dailyCandleTime === dailyCandleTime &&
+    cached.dailyCandleTime === normalizedCandleTime &&
     now - cached.fetchedAt < TV_RATING_CACHE_TTL_MS
   ) {
     return cached.rating;
@@ -237,6 +245,7 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
   if (
     cached &&
     cached.unavailableUntil &&
+    cached.dailyCandleTime === normalizedCandleTime &&
     now < cached.unavailableUntil
   ) {
     return cached.rating || unavailableTvRating('N/A');
@@ -248,7 +257,7 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
 
     if (valid) {
       tvRatingCacheBySymbol.set(symbol, {
-        dailyCandleTime,
+        dailyCandleTime: normalizedCandleTime,
         rating: valid,
         fetchedAt: now,
         unavailableUntil: 0
@@ -257,21 +266,28 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
     }
 
     if (cached && cached.rating) {
+      console.log(
+        `[signalManager][TV_Diag] ${symbol} returned unavailable (${raw?.reason || raw?.label || 'unrated'}); reusing last valid cached rating.`
+      );
       return cached.rating;
     }
 
     const fallback = unavailableTvRating(raw?.label || 'N/A');
     tvRatingCacheBySymbol.set(symbol, {
-      dailyCandleTime,
+      dailyCandleTime: normalizedCandleTime,
       rating: fallback,
       fetchedAt: now,
       unavailableUntil: now + TV_UNAVAILABLE_COOLDOWN_MS
     });
 
+    console.log(
+      `[signalManager][TV_Diag] ${symbol} unavailable (${raw?.reason || raw?.label || 'no score'}); cooldown ${TV_UNAVAILABLE_COOLDOWN_MS}ms.`
+    );
+
     return fallback;
   } catch (error) {
     console.warn(
-      `[signalManager] TradingView rating lookup skipped for ${symbol}: ${error.message}`
+      `[signalManager][TV_Diag] TradingView rating lookup failed for ${symbol}: ${error.message}`
     );
 
     if (cached && cached.rating) {
@@ -280,7 +296,7 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
 
     const fallback = unavailableTvRating('N/A');
     tvRatingCacheBySymbol.set(symbol, {
-      dailyCandleTime,
+      dailyCandleTime: normalizedCandleTime,
       rating: fallback,
       fetchedAt: now,
       unavailableUntil: now + TV_UNAVAILABLE_COOLDOWN_MS
@@ -303,6 +319,9 @@ async function evaluateSignal(
 
   const latestDailyCandle = daily[daily.length - 1];
   const dailyCandleTime = getCandleTimestamp(latestDailyCandle) || null;
+  const activeRootCandleTime = normalizeEpochMs(
+    options.activeRootDailyCandleTime
+  );
 
   const detectedRoot = evaluateDailyRootCriteria(daily, {
     ...ticker,
@@ -311,8 +330,9 @@ async function evaluateSignal(
 
   const monitoringSameDailyRoot =
     options.monitorActiveRoot === true &&
-    Number(options.activeRootDailyCandleTime || 0) ===
-      Number(dailyCandleTime || 0);
+    activeRootCandleTime !== null &&
+    dailyCandleTime !== null &&
+    activeRootCandleTime === dailyCandleTime;
 
   if (!detectedRoot && !monitoringSameDailyRoot) {
     lastMtfSnapshots.delete(symbol);
@@ -379,6 +399,14 @@ async function evaluateSignal(
     activeOpenPrices: { ...mtf.activeOpenPrices },
     emittedFlipKeys: [...(mtf.emittedFlipKeys || [])]
   });
+
+  if (mtf.aligned) {
+    console.log(
+      `[signalManager][MTF_Diag] ${symbol} mtf.aligned=true status=${mtf.status} ` +
+        `alignmentFlip=${mtf.alignmentFlip} flippedBullish=${JSON.stringify(mtf.flippedBullish || [])} ` +
+        `latestFlipTf=${mtf.latestFlippedBullishTimeframe || 'none'}`
+    );
+  }
 
   const [liquidity, tvRating, previousState] = await Promise.all([
     evaluateLiquiditySafe(symbol, currentPrice, ticker),
@@ -466,7 +494,26 @@ async function evaluateSignal(
   return signal;
 }
 
+function pruneSignalCaches(maxAgeMs = 48 * 60 * 60 * 1000) {
+  const cutoff = Date.now() - Math.max(60000, Number(maxAgeMs || 0));
+
+  for (const [symbol, snap] of lastMtfSnapshots.entries()) {
+    const ts = normalizeEpochMs(snap?.dailyCandleTime);
+    if (!ts || ts < cutoff) {
+      lastMtfSnapshots.delete(symbol);
+    }
+  }
+
+  for (const [symbol, entry] of tvRatingCacheBySymbol.entries()) {
+    const fetchedAt = Number(entry?.fetchedAt || 0);
+    if (!fetchedAt || fetchedAt < cutoff) {
+      tvRatingCacheBySymbol.delete(symbol);
+    }
+  }
+}
+
 module.exports = {
   evaluateSignal,
-  detectDailyRootSignal
+  detectDailyRootSignal,
+  pruneSignalCaches
 };
