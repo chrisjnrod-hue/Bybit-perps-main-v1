@@ -426,13 +426,12 @@ function shouldEmitMtfAlignmentAlert(signal) {
     signal.mtfAligned === true &&
     signal.mtfStatus === 'bullish';
 
-  if (!aligned) return false;
-
   return (
-    signal.mtfAlignmentFlip === true ||
-    (Boolean(signal.mtfLatestFlippedBullish) &&
-      Number(signal.mtfLatestFlipCandleTime) > 0 &&
-      Number(signal.mtfLatestFlipOpenPrice) > 0)
+    aligned &&
+    signal.mtfAlignmentFlip === true &&
+    Boolean(signal.mtfLatestFlippedBullish) &&
+    Number(signal.mtfLatestFlipCandleTime) > 0 &&
+    Number(signal.mtfLatestFlipOpenPrice) > 0
   );
 }
 
