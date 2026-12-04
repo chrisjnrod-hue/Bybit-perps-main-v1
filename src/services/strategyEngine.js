@@ -107,6 +107,7 @@ const tradeCandidates = new Map();
 const activeRoots = new Map();
 const evaluatingSymbols = new Set();
 const reevaluateSymbols = new Set();
+const inFlightSummaryKeys = new Set();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -172,7 +173,9 @@ function hasLiveAccountConfig() {
 }
 
 function dailySignalKey(signal) {
-  return `${signal.symbol}:${Number(normalizeEpochMs(signal.dailyCandleTime) || 0)}`;
+  const cleanSymbol = String(signal.symbol || '').trim().toUpperCase();
+  const ts = Number(normalizeEpochMs(signal.dailyCandleTime) || 0);
+  return `${cleanSymbol}:${ts}`;
 }
 
 function persistentNotificationKey(type, signal) {
@@ -191,6 +194,12 @@ function persistentNotificationKey(type, signal) {
   }
 
   return `${type}:${dailySignalKey(signal)}`;
+}
+
+async function isAlreadySent(key) {
+  if (!key) return false;
+  if (inFlightSummaryKeys.has(key)) return true;
+  return notificationWasSent(key);
 }
 
 async function sendTelegramBlock(text, dedupeKey) {
@@ -434,19 +443,26 @@ async function maybeSendAlignmentAlert(signal, marketData) {
 
   const key = persistentNotificationKey(ALIGNMENT_PREFIX, signal);
 
-  if (await notificationWasSent(key)) {
+  if (await isAlreadySent(key)) {
     return false;
   }
 
+  inFlightSummaryKeys.add(key);
+
   const formatted = formatMtfAlignmentAlert(alertData(signal, marketData));
-  dispatchTelegramNonBlocking(formatted, key, async () => {
-    await markNotificationSent(
-      key,
-      signal.symbol,
-      normalizeEpochMs(signal.dailyCandleTime),
-      signal.reason
-    );
-  });
+  dispatchTelegramNonBlocking(
+    formatted,
+    key,
+    async () => {
+      await markNotificationSent(
+        key,
+        signal.symbol,
+        normalizeEpochMs(signal.dailyCandleTime),
+        signal.reason
+      );
+      inFlightSummaryKeys.delete(key);
+    }
+  );
 
   return true;
 }
@@ -456,7 +472,7 @@ async function processSingleTradeCandidate(candidate) {
   const key = persistentNotificationKey(RECOMMENDATION_PREFIX, signal);
 
   try {
-    if (await notificationWasSent(key)) {
+    if (await isAlreadySent(key)) {
       return;
     }
 
@@ -490,6 +506,7 @@ async function processSingleTradeCandidate(candidate) {
       plan
     });
 
+    inFlightSummaryKeys.add(key);
     dispatchTelegramNonBlocking(telegramText, key, async () => {
       await markNotificationSent(
         key,
@@ -497,8 +514,10 @@ async function processSingleTradeCandidate(candidate) {
         normalizeEpochMs(signal.dailyCandleTime),
         signal.reason
       );
+      inFlightSummaryKeys.delete(key);
     });
   } catch (error) {
+    inFlightSummaryKeys.delete(key);
     console.error(
       `Trade candidate processing failed for ${signal.symbol}:`,
       error.message
@@ -862,16 +881,36 @@ function rootSummaryKey(root) {
 }
 
 async function sendRootSummary(roots, scanType) {
-  const summaryRoots = (roots || []).map((root) => ({
-    ...root,
-    summaryKey: rootSummaryKey(root)
-  }));
+  const dedupedByKey = new Map();
+  for (const root of roots || []) {
+    const key = rootSummaryKey(root);
+    if (!dedupedByKey.has(key)) {
+      dedupedByKey.set(key, {
+        ...root,
+        summaryKey: key
+      });
+    }
+  }
+
+  const summaryRoots = [...dedupedByKey.values()];
 
   if (scanType === 'startup') {
     if (summaryRoots.length === 0) return [];
 
-    const chunks = formatSummaryTelegramChunks(summaryRoots);
-    const batchKey = `${scanType}:${Date.now()}`;
+    const unseenStartupRoots = [];
+    for (const root of summaryRoots) {
+      if (!(await isAlreadySent(root.summaryKey))) {
+        unseenStartupRoots.push(root);
+        inFlightSummaryKeys.add(root.summaryKey);
+      }
+    }
+
+    if (unseenStartupRoots.length === 0) return [];
+
+    const chunks = formatSummaryTelegramChunks(unseenStartupRoots);
+    const batchKey = `${scanType}:${unseenStartupRoots
+      .map((root) => root.summaryKey)
+      .join('|')}`;
     let allChunksSent = true;
 
     for (let index = 0; index < chunks.length; index++) {
@@ -887,38 +926,57 @@ async function sendRootSummary(roots, scanType) {
       }
     }
 
-    if (!allChunksSent) return [];
+    try {
+      if (!allChunksSent) return [];
 
-    await Promise.all(
-      summaryRoots.map((root) =>
-        markNotificationSent(
-          root.summaryKey,
-          root.symbol,
-          normalizeEpochMs(root.dailyCandleTime),
-          root.reason
+      await Promise.all(
+        unseenStartupRoots.map((root) =>
+          markNotificationSent(
+            root.summaryKey,
+            root.symbol,
+            normalizeEpochMs(root.dailyCandleTime),
+            root.reason
+          )
         )
-      )
-    );
+      );
 
-    return summaryRoots;
+      return unseenStartupRoots;
+    } finally {
+      for (const root of unseenStartupRoots) {
+        inFlightSummaryKeys.delete(root.summaryKey);
+      }
+    }
   }
 
-  const seenFlags = await Promise.all(
-    summaryRoots.map((root) => notificationWasSent(root.summaryKey))
-  );
-  const unseenRoots = summaryRoots.filter((_, idx) => !seenFlags[idx]);
+  const unseenRoots = [];
+  for (const root of summaryRoots) {
+    if (!(await isAlreadySent(root.summaryKey))) {
+      unseenRoots.push(root);
+      inFlightSummaryKeys.add(root.summaryKey);
+    }
+  }
 
   if (unseenRoots.length === 0) {
     const hourlyBucket = new Date().toISOString().slice(0, 13);
     const noNewKey = `no-new-root:${scanType}:${hourlyBucket}`;
 
-    if (!(await notificationWasSent(noNewKey))) {
-      const sent = await sendTelegramBlock(
-        'No new signals at this time interval.',
-        noNewKey
-      );
-      if (sent) {
-        await markNotificationSent(noNewKey, 'SYSTEM', Date.now(), 'no-new-root');
+    if (!(await isAlreadySent(noNewKey))) {
+      inFlightSummaryKeys.add(noNewKey);
+      try {
+        const sent = await sendTelegramBlock(
+          'No new signals at this time interval.',
+          noNewKey
+        );
+        if (sent) {
+          await markNotificationSent(
+            noNewKey,
+            'SYSTEM',
+            Date.now(),
+            'no-new-root'
+          );
+        }
+      } finally {
+        inFlightSummaryKeys.delete(noNewKey);
       }
     }
 
@@ -945,20 +1003,26 @@ async function sendRootSummary(roots, scanType) {
     }
   }
 
-  if (!allChunksSent) return [];
+  try {
+    if (!allChunksSent) return [];
 
-  await Promise.all(
-    unseenRoots.map((root) =>
-      markNotificationSent(
-        root.summaryKey,
-        root.symbol,
-        normalizeEpochMs(root.dailyCandleTime),
-        root.reason
+    await Promise.all(
+      unseenRoots.map((root) =>
+        markNotificationSent(
+          root.summaryKey,
+          root.symbol,
+          normalizeEpochMs(root.dailyCandleTime),
+          root.reason
+        )
       )
-    )
-  );
+    );
 
-  return unseenRoots;
+    return unseenRoots;
+  } finally {
+    for (const root of unseenRoots) {
+      inFlightSummaryKeys.delete(root.summaryKey);
+    }
+  }
 }
 
 async function collectCurrentRoots(symbolList) {
@@ -1086,10 +1150,8 @@ async function runInitialScan(symbolList) {
   try {
     const roots = await collectCurrentRoots(symbolList);
 
-    await Promise.all([
-      sendRootSummary(currentCriteriaRoots(roots), 'startup'),
-      dispatchRoots(roots)
-    ]);
+    await sendRootSummary(currentCriteriaRoots(roots), 'startup');
+    await dispatchRoots(roots);
   } finally {
     batchScanRunning = false;
   }
@@ -1106,10 +1168,8 @@ async function runBoundaryScan() {
 
     const roots = await collectCurrentRoots([...symbols]);
 
-    await Promise.all([
-      sendRootSummary(currentCriteriaRoots(roots), 'boundary'),
-      dispatchRoots(roots)
-    ]);
+    await sendRootSummary(currentCriteriaRoots(roots), 'boundary');
+    await dispatchRoots(roots);
   } catch (error) {
     console.error('Boundary scan failed:', error);
   } finally {
