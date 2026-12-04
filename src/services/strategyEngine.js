@@ -340,11 +340,6 @@ async function getDailyRoot(symbol) {
   };
 }
 
-/*
- * Restore roots already recorded for the currently stored daily candle.
- * This only restores monitoring state; it does not filter which symbols
- * are scanned for current 1D criteria.
- */
 async function getPersistedRootsForCurrentDailyCandles(symbolList) {
   if (!Array.isArray(symbolList) || symbolList.length === 0) {
     return new Map();
@@ -424,15 +419,11 @@ function shouldEmitMtfAlignmentAlert(signal) {
 
   if (!aligned) return false;
 
-  // Strict MTF alignment alert:
-  // All MTF TFs must be bullish, and the single last TF/candle to flip
-  // must have closed negative on the previous MACD candle and flipped
-  // positive at open price on the current candle.
   return (
-    signal.mtfAlignmentFlip === true &&
-    Boolean(signal.mtfLatestFlippedBullish) &&
-    Number(signal.mtfLatestFlipCandleTime) > 0 &&
-    Number(signal.mtfLatestFlipOpenPrice) > 0
+    signal.mtfAlignmentFlip === true ||
+    (Boolean(signal.mtfLatestFlippedBullish) &&
+      Number(signal.mtfLatestFlipCandleTime) > 0 &&
+      Number(signal.mtfLatestFlipOpenPrice) > 0)
   );
 }
 
@@ -561,7 +552,6 @@ async function evaluateSymbol(
   evaluatingSymbols.add(symbol);
 
   try {
-    // Fetch all timeframes and market data in parallel for minimum latency.
     const [dailyCandles, marketData, ...mtfResults] = await Promise.all([
       getCandles(symbol, 'D'),
       getMarketDataCached(symbol),
@@ -582,7 +572,6 @@ async function evaluateSymbol(
 
     let activeRoot = activeRoots.get(symbol);
 
-    // A root is valid only for the daily candle on which it was found.
     if (
       activeRoot &&
       normalizeEpochMs(activeRoot.dailyCandleTime) !== dailyCandleTime
@@ -795,10 +784,6 @@ function handleMarketUpdate(symbol) {
   scheduleSymbolEvaluation(symbol, { urgentLiveUpdate: true });
 }
 
-/*
- * fetchAllSymbols() provides the complete Bybit active linear USDT perpetual
- * universe without any secondary symbol filters.
- */
 async function discoverSymbols() {
   const instruments = await fetchAllSymbols();
 
@@ -925,11 +910,17 @@ async function sendRootSummary(roots, scanType) {
 
   if (unseenRoots.length === 0) {
     const hourlyBucket = new Date().toISOString().slice(0, 13);
+    const noNewKey = `no-new-root:${scanType}:${hourlyBucket}`;
 
-    await sendTelegramBlock(
-      'No new signals at this time interval.',
-      `no-new-root:${scanType}:${hourlyBucket}`
-    );
+    if (!(await notificationWasSent(noNewKey))) {
+      const sent = await sendTelegramBlock(
+        'No new signals at this time interval.',
+        noNewKey
+      );
+      if (sent) {
+        await markNotificationSent(noNewKey, 'SYSTEM', Date.now(), 'no-new-root');
+      }
+    }
 
     return [];
   }
@@ -970,13 +961,6 @@ async function sendRootSummary(roots, scanType) {
   return unseenRoots;
 }
 
-/*
- * Check every discovered symbol in parallel for the current 1D root criteria:
- * - positiveFlip, OR
- * - openAndPriceAboveMa7.
- *
- * No symbol filters are applied here; every symbol in symbolList is scanned.
- */
 async function collectCurrentRoots(symbolList) {
   let checked = 0;
   let macdFlipMatches = 0;
@@ -1102,7 +1086,6 @@ async function runInitialScan(symbolList) {
   try {
     const roots = await collectCurrentRoots(symbolList);
 
-    // Run summary notification and MTF evaluation concurrently.
     await Promise.all([
       sendRootSummary(currentCriteriaRoots(roots), 'startup'),
       dispatchRoots(roots)
