@@ -66,12 +66,12 @@ const GOOD_MARKET_DATA_MAX_AGE_MS = Math.max(
   Number(config.GOOD_MARKET_DATA_MAX_AGE_MS || 5 * 60 * 1000)
 );
 const EVALUATION_DEBOUNCE_MS = Math.max(
-  10,
-  Number(config.EVALUATION_DEBOUNCE_MS || 25)
+  25,
+  Number(config.EVALUATION_DEBOUNCE_MS || 75)
 );
 const TRADE_RANKING_WINDOW_MS = Math.max(
-  50,
-  Number(config.TRADE_RANKING_WINDOW_MS || 100)
+  100,
+  Number(config.TRADE_RANKING_WINDOW_MS || 250)
 );
 const BOUNDARY_SETTLE_BUFFER_MS = 1500;
 
@@ -226,35 +226,6 @@ async function sendTelegramBlock(text, dedupeKey) {
   });
 }
 
-function dispatchTelegramNonBlocking(text, dedupeKey, afterSent, onFinally) {
-  if (!text) {
-    if (typeof onFinally === 'function') onFinally();
-    return;
-  }
-
-  void (async () => {
-    try {
-      const result = await sendTelegramBlock(text, dedupeKey);
-      if (result && typeof afterSent === 'function') {
-        await afterSent(result);
-      } else if (!result) {
-        console.warn(
-          `[strategyEngine] Telegram send returned empty/suppressed (${dedupeKey}).`
-        );
-      }
-    } catch (error) {
-      console.warn(
-        `[strategyEngine] Non-blocking Telegram send failed (${dedupeKey}):`,
-        error.message
-      );
-    } finally {
-      if (typeof onFinally === 'function') {
-        onFinally();
-      }
-    }
-  })();
-}
-
 function mergeMarketDataWithFallback(symbol, raw) {
   const now = Date.now();
   const prevGood = lastGoodMarketData.get(symbol);
@@ -375,6 +346,11 @@ async function getDailyRoot(symbol) {
   };
 }
 
+/*
+ * Restore roots already recorded for the currently stored daily candle.
+ * This only restores monitoring state; it does not filter which symbols
+ * are scanned for current 1D criteria.
+ */
 async function getPersistedRootsForCurrentDailyCandles(symbolList) {
   if (!Array.isArray(symbolList) || symbolList.length === 0) {
     return new Map();
@@ -460,8 +436,13 @@ function shouldEmitMtfAlignmentAlert(signal) {
     signal.mtfAligned === true &&
     signal.mtfStatus === 'bullish';
 
+  if (!aligned) return false;
+
+  // Strict MTF alignment alert:
+  // All MTF TFs must be bullish, and the single last TF/candle to flip
+  // must have closed negative on the previous MACD candle and flipped
+  // positive at open price on the current candle.
   return (
-    aligned &&
     signal.mtfAlignmentFlip === true &&
     Boolean(signal.mtfLatestFlippedBullish) &&
     Number(signal.mtfLatestFlipCandleTime) > 0 &&
@@ -477,8 +458,7 @@ async function maybeSendAlignmentAlert(signal, marketData) {
           `status=${signal.mtfStatus}, alignmentFlip=${signal.mtfAlignmentFlip}, ` +
           `latestFlippedTf=${signal.mtfLatestFlippedBullish || 'none'}, ` +
           `flipTime=${signal.mtfLatestFlipCandleTime || 0}, ` +
-          `flipOpen=${signal.mtfLatestFlipOpenPrice || 0}, ` +
-          `values=${JSON.stringify(signal.mtfValues || {})}`
+          `flipOpen=${signal.mtfLatestFlipOpenPrice || 0}`
       );
     }
     return false;
@@ -487,119 +467,29 @@ async function maybeSendAlignmentAlert(signal, marketData) {
   const key = persistentNotificationKey(ALIGNMENT_PREFIX, signal);
 
   if (await isAlreadySent(key)) {
-    console.log(
-      `[strategyEngine][MTF_Diag] ${signal.symbol} alignment alert already sent (${key}).`
-    );
     return false;
   }
 
   inFlightSummaryKeys.add(key);
 
-  const formatted = formatMtfAlignmentAlert(alertData(signal, marketData));
-  dispatchTelegramNonBlocking(
-    formatted,
-    key,
-    async () => {
-      await markNotificationSent(
-        key,
-        signal.symbol,
-        normalizeEpochMs(signal.dailyCandleTime),
-        signal.reason
-      );
-    },
-    () => {
-      inFlightSummaryKeys.delete(key);
-    }
-  );
-
-  return true;
-}
-
-async function processSingleTradeCandidate(candidate) {
-  const { signal, market } = candidate;
-  const key = persistentNotificationKey(RECOMMENDATION_PREFIX, signal);
-
   try {
-    if (await isAlreadySent(key)) {
-      return;
-    }
+    const result = await sendTelegramBlock(
+      formatMtfAlignmentAlert(alertData(signal, marketData)),
+      key
+    );
 
-    const liveMode = hasLiveAccountConfig();
-    const simulatedMode = !liveMode && isSimulatedTradeAlertsEnabled();
+    if (!result) return false;
 
-    if (!liveMode && !simulatedMode) {
-      return;
-    }
-
-    const openCount = await countOpenTrades();
-    const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
-    if (openCount >= maxOpenTrades) {
-      console.log(
-        `[strategyEngine] Trade candidate ${signal.symbol} skipped: open trades (${openCount}) >= MAX_OPEN_TRADES (${maxOpenTrades}).`
-      );
-      return;
-    }
-
-    const eligibility = shouldOpenTrade(signal, market);
-    if (!eligibility.open) {
-      console.log(
-        `[strategyEngine] Trade candidate ${signal.symbol} not eligible: ${eligibility.reason || 'criteria not met'}.`
-      );
-      return;
-    }
-
-    const plan = buildTradePlan(signal, market);
-    let savedTrade = null;
-
-    if (liveMode) {
-      savedTrade = await ensureTradeFromSignal(signal, plan);
-      if (!savedTrade) {
-        console.log(
-          `[strategyEngine] Live trade persistence returned empty for ${signal.symbol}.`
-        );
-        return;
-      }
-    }
-
-    const telegramText = formatRecommendationTelegram({
-      symbol: signal.symbol,
-      action: liveMode ? 'open' : 'simulated',
-      simulated: simulatedMode,
-      tvScore: signal.tvScore,
-      tvScoreAvailable: signal.tvScoreAvailable,
-      tvScorePercent: signal.tvScorePercent,
-      tvScoreLabel: signal.tvScoreLabel,
-      customScore: signal.customScore,
-      customScoreLabel: signal.customScoreLabel,
-      mtfStatus: signal.mtfStatus,
-      mtfValues: signal.mtfValues,
-      liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
-      reason: signal.reason,
-      plan
-    });
-
-    inFlightSummaryKeys.add(key);
-    dispatchTelegramNonBlocking(
-      telegramText,
+    await markNotificationSent(
       key,
-      async () => {
-        await markNotificationSent(
-          key,
-          signal.symbol,
-          normalizeEpochMs(signal.dailyCandleTime),
-          signal.reason
-        );
-      },
-      () => {
-        inFlightSummaryKeys.delete(key);
-      }
+      signal.symbol,
+      normalizeEpochMs(signal.dailyCandleTime),
+      signal.reason
     );
-  } catch (error) {
+
+    return true;
+  } finally {
     inFlightSummaryKeys.delete(key);
-    console.error(
-      `Trade candidate processing failed for ${signal.symbol}:`,
-      error.message
-    );
   }
 }
 
@@ -639,9 +529,93 @@ async function flushTradeCandidateQueue() {
   const candidates = rankTradeCandidates([...tradeCandidates.values()]);
   tradeCandidates.clear();
 
-  await Promise.all(
-    candidates.map((candidate) => processSingleTradeCandidate(candidate))
-  );
+  const liveMode = hasLiveAccountConfig();
+  const simulatedMode = !liveMode && isSimulatedTradeAlertsEnabled();
+
+  if (!liveMode && !simulatedMode) {
+    return;
+  }
+
+  for (const candidate of candidates) {
+    const { signal, market } = candidate;
+    const key = persistentNotificationKey(RECOMMENDATION_PREFIX, signal);
+
+    try {
+      if (await isAlreadySent(key)) {
+        continue;
+      }
+
+      const openCount = await countOpenTrades();
+      const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
+      if (openCount >= maxOpenTrades) {
+        console.log(
+          `[strategyEngine] Trade candidate queue stopped: open trades (${openCount}) >= MAX_OPEN_TRADES (${maxOpenTrades}).`
+        );
+        break;
+      }
+
+      const eligibility = shouldOpenTrade(signal, market);
+      if (!eligibility.open) {
+        console.log(
+          `[strategyEngine] Trade candidate ${signal.symbol} not eligible: ${eligibility.reason || 'criteria not met'}.`
+        );
+        continue;
+      }
+
+      const plan = buildTradePlan(signal, market);
+      let savedTrade = null;
+
+      if (liveMode) {
+        savedTrade = await ensureTradeFromSignal(signal, plan);
+        if (!savedTrade) continue;
+      }
+
+      inFlightSummaryKeys.add(key);
+
+      try {
+        const result = await sendTelegramBlock(
+          formatRecommendationTelegram({
+            symbol: signal.symbol,
+            action: liveMode ? 'open' : 'simulated',
+            simulated: simulatedMode,
+            tvScore: signal.tvScore,
+            tvScoreAvailable: signal.tvScoreAvailable,
+            tvScorePercent: signal.tvScorePercent,
+            tvScoreLabel: signal.tvScoreLabel,
+            customScore: signal.customScore,
+            customScoreLabel: signal.customScoreLabel,
+            mtfStatus: signal.mtfStatus,
+            mtfValues: signal.mtfValues,
+            liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
+            reason: signal.reason,
+            plan
+          }),
+          key
+        );
+
+        if (result) {
+          await markNotificationSent(
+            key,
+            signal.symbol,
+            normalizeEpochMs(signal.dailyCandleTime),
+            signal.reason
+          );
+        }
+      } finally {
+        inFlightSummaryKeys.delete(key);
+      }
+    } catch (error) {
+      inFlightSummaryKeys.delete(key);
+      console.error(
+        `Trade candidate processing failed for ${signal.symbol}:`,
+        error.message
+      );
+    }
+
+    if (config.TELEGRAM_SEND_DELAY_MS > 0) {
+      await delay(config.TELEGRAM_SEND_DELAY_MS);
+    }
+  }
 }
 
 async function evaluateSymbol(
@@ -656,6 +630,7 @@ async function evaluateSymbol(
   evaluatingSymbols.add(symbol);
 
   try {
+    // Fetch all timeframes and market data in parallel for minimum latency.
     const [dailyCandles, marketData, ...mtfResults] = await Promise.all([
       getCandles(symbol, 'D'),
       getMarketDataCached(symbol),
@@ -676,6 +651,7 @@ async function evaluateSymbol(
 
     let activeRoot = activeRoots.get(symbol);
 
+    // A root is valid only for the daily candle on which it was found.
     if (
       activeRoot &&
       normalizeEpochMs(activeRoot.dailyCandleTime) !== dailyCandleTime
@@ -838,7 +814,7 @@ async function handleKline(msg) {
   try {
     await saveKline(details.symbol, details.timeframe, candle);
 
-    scheduleSymbolEvaluation(details.symbol, { urgentLiveUpdate: true });
+    scheduleSymbolEvaluation(details.symbol);
 
     if (details.timeframe === 'D') {
       void syncOpenTradesFromMarket();
@@ -851,7 +827,7 @@ async function handleKline(msg) {
   }
 }
 
-function scheduleSymbolEvaluation(symbol, { urgentLiveUpdate = false } = {}) {
+function scheduleSymbolEvaluation(symbol) {
   if (!symbol) return;
 
   const oldTimer = pendingEvaluations.get(symbol);
@@ -859,14 +835,14 @@ function scheduleSymbolEvaluation(symbol, { urgentLiveUpdate = false } = {}) {
 
   const timer = setTimeout(() => {
     pendingEvaluations.delete(symbol);
-    void processSymbol(symbol, { urgentLiveUpdate });
+    void processSymbol(symbol);
   }, EVALUATION_DEBOUNCE_MS);
 
   pendingEvaluations.set(symbol, timer);
 }
 
-async function processSymbol(symbol, { urgentLiveUpdate = false } = {}) {
-  if (!startupReady || (batchScanRunning && !urgentLiveUpdate)) {
+async function processSymbol(symbol) {
+  if (!startupReady || batchScanRunning) {
     deferredSymbols.add(symbol);
     return;
   }
@@ -885,9 +861,13 @@ function handleMarketUpdate(symbol) {
   if (!symbol) return;
 
   marketDataCache.delete(symbol);
-  scheduleSymbolEvaluation(symbol, { urgentLiveUpdate: true });
+  scheduleSymbolEvaluation(symbol);
 }
 
+/*
+ * fetchAllSymbols() provides the complete Bybit active linear USDT perpetual
+ * universe without any secondary symbol filters.
+ */
 async function discoverSymbols() {
   const instruments = await fetchAllSymbols();
 
@@ -965,7 +945,7 @@ function rootSummaryKey(root) {
   return persistentNotificationKey(ROOT_SUMMARY_PREFIX, root);
 }
 
-async function sendSummaryChunksAndMark(unseenRoots, scanType) {
+async function sendSummaryChunksAndMark(unseenRoots, scanType, batchKey) {
   const chunks = formatSummaryTelegramChunks(unseenRoots);
   if (!Array.isArray(chunks) || chunks.length === 0) {
     console.warn(
@@ -973,10 +953,6 @@ async function sendSummaryChunksAndMark(unseenRoots, scanType) {
     );
     return [];
   }
-
-  const batchKey = `${scanType}:${unseenRoots
-    .map((root) => root.summaryKey)
-    .join('|')}`;
 
   let allChunksSent = true;
 
@@ -1056,7 +1032,12 @@ async function sendRootSummary(roots, scanType) {
     );
 
     try {
-      return await sendSummaryChunksAndMark(unseenStartupRoots, scanType);
+      const batchKey = `${scanType}:${Date.now()}`;
+      return await sendSummaryChunksAndMark(
+        unseenStartupRoots,
+        scanType,
+        batchKey
+      );
     } finally {
       for (const root of unseenStartupRoots) {
         inFlightSummaryKeys.delete(root.summaryKey);
@@ -1100,7 +1081,10 @@ async function sendRootSummary(roots, scanType) {
   }
 
   try {
-    return await sendSummaryChunksAndMark(unseenRoots, scanType);
+    const batchKey = `${scanType}:${unseenRoots
+      .map((root) => root.summaryKey)
+      .join('|')}`;
+    return await sendSummaryChunksAndMark(unseenRoots, scanType, batchKey);
   } finally {
     for (const root of unseenRoots) {
       inFlightSummaryKeys.delete(root.summaryKey);
@@ -1108,6 +1092,13 @@ async function sendRootSummary(roots, scanType) {
   }
 }
 
+/*
+ * Check every discovered symbol in parallel for the current 1D root criteria:
+ * - positiveFlip, OR
+ * - openAndPriceAboveMa7.
+ *
+ * No symbol filters are applied here; every symbol in symbolList is scanned.
+ */
 async function collectCurrentRoots(symbolList) {
   let checked = 0;
   let macdFlipMatches = 0;
@@ -1238,8 +1229,11 @@ async function runInitialScan(symbolList) {
       `[strategyEngine] Initial scan summary candidates=${matched.length} (totalActiveRoots=${roots.length}, liveAccount=${hasLiveAccountConfig()}, simulatedAlerts=${isSimulatedTradeAlertsEnabled()}).`
     );
 
-    await sendRootSummary(matched, 'startup');
-    await dispatchRoots(roots);
+    // Run summary notification and MTF evaluation concurrently.
+    await Promise.all([
+      sendRootSummary(matched, 'startup'),
+      dispatchRoots(roots)
+    ]);
   } finally {
     batchScanRunning = false;
   }
@@ -1256,8 +1250,10 @@ async function runBoundaryScan() {
 
     const roots = await collectCurrentRoots([...symbols]);
 
-    await sendRootSummary(currentCriteriaRoots(roots), 'boundary');
-    await dispatchRoots(roots);
+    await Promise.all([
+      sendRootSummary(currentCriteriaRoots(roots), 'boundary'),
+      dispatchRoots(roots)
+    ]);
   } catch (error) {
     console.error('Boundary scan failed:', error);
   } finally {
