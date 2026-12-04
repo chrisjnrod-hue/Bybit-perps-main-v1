@@ -197,6 +197,16 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
 
   const alignmentFlip = aligned && isNewUnseenFlip;
 
+  if (aligned && !alignmentFlip) {
+    console.log(
+      `[mtfAlignment][Diag] aligned=true but alignmentFlip=false: ` +
+        `flippedBullish=${JSON.stringify(flippedBullish)}, ` +
+        `latestFlip=${latestFlippedBullish ? latestFlippedBullish.flipKey : 'none'}, ` +
+        `seenCount=${seenFlipKeys.size}, ` +
+        `hists=${JSON.stringify(histogramValues)}, prevHists=${JSON.stringify(previousHistogramValues)}`
+    );
+  }
+
   const nextEmittedFlipKeys = new Set(seenFlipKeys);
   if (aligned && latestFlippedBullish) {
     nextEmittedFlipKeys.add(latestFlippedBullish.flipKey);
