@@ -1322,26 +1322,42 @@ async function drainDeferredSymbols() {
   );
 }
 
-function resolveBoundaryScanTimeframe() {
+function resolveBoundaryScanIntervalMs() {
   const configuredMs = Number(
-    config.BOUNDARY_SCAN_INTERVAL_MS || 15 * 60 * 1000
+    config.BOUNDARY_SCAN_INTERVAL_MS ||
+    15 * 60 * 1000
   );
 
-  const exact = Object.entries(BYBIT_TF_MS).find(
-    ([, ms]) => ms === configuredMs
+  return Math.max(
+    1000,
+    Number.isFinite(configuredMs)
+      ? configuredMs
+      : 15 * 60 * 1000
   );
+}
 
-  if (exact) return exact[0];
+function nextWallClockBoundaryDelayMs() {
+  const intervalMs = resolveBoundaryScanIntervalMs();
+  const now = Date.now();
+  const remainder = now % intervalMs;
 
-  const sorted = Object.entries(BYBIT_TF_MS).sort(
-    (a, b) => a[1] - b[1]
-  );
-
-  for (const [timeframe, ms] of sorted) {
-    if (configuredMs <= ms) return timeframe;
+  if (remainder === 0) {
+    return intervalMs + BOUNDARY_SETTLE_BUFFER_MS;
   }
 
-  return '15';
+  return Math.max(
+    250,
+    intervalMs - remainder + BOUNDARY_SETTLE_BUFFER_MS
+  );
+}
+
+function scheduleNextBoundary() {
+  const timer = setTimeout(async () => {
+    await runBoundaryScan();
+    scheduleNextBoundary();
+  }, nextWallClockBoundaryDelayMs());
+
+  timer.unref?.();
 }
 
 function nextWallClockBoundaryDelayMs(timeframe = '15') {
