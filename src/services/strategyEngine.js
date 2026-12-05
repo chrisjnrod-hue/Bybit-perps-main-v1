@@ -1257,10 +1257,8 @@ async function runInitialScan(symbolList) {
   batchScanRunning = true;
 
   try {
-    const roots =
-      await collectCurrentRoots(symbolList);
-    const matched =
-      currentCriteriaRoots(roots);
+    const roots = await collectCurrentRoots(symbolList);
+    const matched = currentCriteriaRoots(roots);
 
     console.log(
       `[strategyEngine] Initial scan summary candidates=${matched.length} ` +
@@ -1269,10 +1267,8 @@ async function runInitialScan(symbolList) {
       `simulatedAlerts=${isSimulatedTradeAlertsEnabled()}).`
     );
 
-    // Root summary is delivered before MTF evaluation.
+    // Send the complete startup root block before MTF evaluation/alerts.
     await sendRootSummary(matched, 'startup');
-
-    // Evaluation may send individual MTF alignment alerts immediately.
     await dispatchRoots(roots);
   } finally {
     batchScanRunning = false;
@@ -1288,28 +1284,16 @@ async function runBoundaryScan() {
   try {
     marketDataCache.clear();
 
-    const roots =
-      await collectCurrentRoots([...symbols]);
-
-    const newlyDiscoveredRoots =
-      roots.filter(root =>
-        root.currentCriteriaMatched &&
-        root.newlyDiscovered
-      );
-
-    // Boundary root updates contain only new roots.
-    await sendRootSummary(
-      newlyDiscoveredRoots,
-      'boundary'
+    const roots = await collectCurrentRoots([...symbols]);
+    const newlyDiscoveredRoots = currentCriteriaRoots(roots).filter(
+      root => root.newlyDiscovered === true
     );
 
-    // MTF alerts remain independent individual alerts.
+    // Boundary root updates are separate from instant MTF alerts.
+    await sendRootSummary(newlyDiscoveredRoots, 'boundary');
     await dispatchRoots(roots);
   } catch (error) {
-    console.error(
-      'Boundary scan failed:',
-      error
-    );
+    console.error('Boundary scan failed:', error);
   } finally {
     batchScanRunning = false;
     boundaryScanRunning = false;
