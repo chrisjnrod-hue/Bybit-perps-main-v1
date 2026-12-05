@@ -992,8 +992,10 @@ async function sendSummaryChunksAndMark(unseenRoots, scanType, batchKey) {
 
 async function sendRootSummary(roots, scanType) {
   const dedupedByKey = new Map();
+
   for (const root of roots || []) {
     const key = rootSummaryKey(root);
+
     if (!dedupedByKey.has(key)) {
       dedupedByKey.set(key, {
         ...root,
@@ -1013,6 +1015,7 @@ async function sendRootSummary(roots, scanType) {
     }
 
     const unseenStartupRoots = [];
+
     for (const root of summaryRoots) {
       if (!(await isAlreadySent(root.summaryKey))) {
         unseenStartupRoots.push(root);
@@ -1033,6 +1036,7 @@ async function sendRootSummary(roots, scanType) {
 
     try {
       const batchKey = `${scanType}:${Date.now()}`;
+
       return await sendSummaryChunksAndMark(
         unseenStartupRoots,
         scanType,
@@ -1045,7 +1049,55 @@ async function sendRootSummary(roots, scanType) {
     }
   }
 
+  if (scanType === 'boundary') {
+    const newlyDiscoveredRoots =
+      summaryRoots.filter(root =>
+        root.newlyDiscovered === true
+      );
+
+    if (newlyDiscoveredRoots.length === 0) {
+      console.log(
+        '[strategyEngine] Boundary root summary skipped: no newly discovered 1D roots.'
+      );
+      return [];
+    }
+
+    const unseenRoots = [];
+
+    for (const root of newlyDiscoveredRoots) {
+      if (!(await isAlreadySent(root.summaryKey))) {
+        unseenRoots.push(root);
+        inFlightSummaryKeys.add(root.summaryKey);
+      }
+    }
+
+    if (unseenRoots.length === 0) {
+      console.log(
+        '[strategyEngine] Boundary root summary skipped: all newly discovered roots were already notified.'
+      );
+      return [];
+    }
+
+    try {
+      const batchKey =
+        `${scanType}:${unseenRoots
+          .map(root => root.summaryKey)
+          .join('|')}`;
+
+      return await sendSummaryChunksAndMark(
+        unseenRoots,
+        scanType,
+        batchKey
+      );
+    } finally {
+      for (const root of unseenRoots) {
+        inFlightSummaryKeys.delete(root.summaryKey);
+      }
+    }
+  }
+
   const unseenRoots = [];
+
   for (const root of summaryRoots) {
     if (!(await isAlreadySent(root.summaryKey))) {
       unseenRoots.push(root);
@@ -1054,37 +1106,20 @@ async function sendRootSummary(roots, scanType) {
   }
 
   if (unseenRoots.length === 0) {
-    const hourlyBucket = new Date().toISOString().slice(0, 13);
-    const noNewKey = `no-new-root:${scanType}:${hourlyBucket}`;
-
-    if (!(await isAlreadySent(noNewKey))) {
-      inFlightSummaryKeys.add(noNewKey);
-      try {
-        const sent = await sendTelegramBlock(
-          'No new signals at this time interval.',
-          noNewKey
-        );
-        if (sent) {
-          await markNotificationSent(
-            noNewKey,
-            'SYSTEM',
-            Date.now(),
-            'no-new-root'
-          );
-        }
-      } finally {
-        inFlightSummaryKeys.delete(noNewKey);
-      }
-    }
-
     return [];
   }
 
   try {
-    const batchKey = `${scanType}:${unseenRoots
-      .map((root) => root.summaryKey)
-      .join('|')}`;
-    return await sendSummaryChunksAndMark(unseenRoots, scanType, batchKey);
+    const batchKey =
+      `${scanType}:${unseenRoots
+        .map(root => root.summaryKey)
+        .join('|')}`;
+
+    return await sendSummaryChunksAndMark(
+      unseenRoots,
+      scanType,
+      batchKey
+    );
   } finally {
     for (const root of unseenRoots) {
       inFlightSummaryKeys.delete(root.summaryKey);
