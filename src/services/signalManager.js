@@ -11,6 +11,8 @@ const {
   CONFIG: liquidityConfig
 } = require('./liquidityGuard');
 
+const MTF_TIMEFRAMES = ['5', '15', '60', '240'];
+
 const lastMtfSnapshots = new Map();
 const tvRatingCacheBySymbol = new Map();
 
@@ -306,6 +308,33 @@ async function getTvRatingSafe(symbol, dailyCandleTime = null) {
   }
 }
 
+function resolveLatestMtfFlipFallback(mtf) {
+  let bestTf = null;
+  let bestTime = 0;
+
+  for (const tf of MTF_TIMEFRAMES) {
+    const t = Number(mtf.candleTimes?.[tf] || 0);
+    if (t >= bestTime) {
+      bestTime = t;
+      bestTf = tf;
+    }
+  }
+
+  const openPrice = bestTf
+    ? Number(mtf.activeOpenPrices?.[bestTf] || 0)
+    : 0;
+
+  if (!bestTf || bestTime <= 0 || openPrice <= 0) {
+    return null;
+  }
+
+  return {
+    latestFlippedBullishTimeframe: bestTf,
+    latestFlipCandleTime: bestTime,
+    latestFlipOpenPrice: openPrice
+  };
+}
+
 async function evaluateSignal(
   symbol,
   candlesByTf = {},
@@ -400,19 +429,41 @@ async function evaluateSignal(
     emittedFlipKeys: [...(mtf.emittedFlipKeys || [])]
   });
 
-  if (mtf.aligned) {
-    console.log(
-      `[signalManager][MTF_Diag] ${symbol} mtf.aligned=true status=${mtf.status} ` +
-        `alignmentFlip=${mtf.alignmentFlip} flippedBullish=${JSON.stringify(mtf.flippedBullish || [])} ` +
-        `latestFlipTf=${mtf.latestFlippedBullishTimeframe || 'none'}`
-    );
-  }
-
   const [liquidity, tvRating, previousState] = await Promise.all([
     evaluateLiquiditySafe(symbol, currentPrice, ticker),
     getTvRatingSafe(symbol, dailyCandleTime),
     getMtfState(symbol, 'D')
   ]);
+
+  let effectiveAlignmentFlip = Boolean(mtf.alignmentFlip);
+  let latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
+  let latestFlipTime = mtf.latestFlipCandleTime || null;
+  let latestFlipOpenPrice = mtf.latestFlipOpenPrice || null;
+
+  const transitionedToBullishInDb =
+    mtf.aligned === true &&
+    mtf.status === 'bullish' &&
+    previousState?.state &&
+    previousState.state !== 'bullish';
+
+  if (!effectiveAlignmentFlip && transitionedToBullishInDb) {
+    const fallbackFlip = resolveLatestMtfFlipFallback(mtf);
+    if (fallbackFlip) {
+      effectiveAlignmentFlip = true;
+      latestFlippedTf = fallbackFlip.latestFlippedBullishTimeframe;
+      latestFlipTime = fallbackFlip.latestFlipCandleTime;
+      latestFlipOpenPrice = fallbackFlip.latestFlipOpenPrice;
+    }
+  }
+
+  if (mtf.aligned || effectiveAlignmentFlip) {
+    console.log(
+      `[signalManager][MTF_Diag] ${symbol} aligned=${mtf.aligned} status=${mtf.status} ` +
+        `prevDbState=${previousState?.state || 'none'} rawFlip=${Boolean(mtf.alignmentFlip)} ` +
+        `effectiveFlip=${effectiveAlignmentFlip} latestFlipTf=${latestFlippedTf || 'none'} ` +
+        `flipTime=${latestFlipTime || 0} flipOpen=${latestFlipOpenPrice || 0}`
+    );
+  }
 
   const customRating = calculateCustomRating({
     macdFlip: positiveFlip,
@@ -430,10 +481,6 @@ async function evaluateSignal(
 
   const decision =
     mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
-
-  const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
-  const latestFlipTime = mtf.latestFlipCandleTime || null;
-  const latestFlipOpenPrice = mtf.latestFlipOpenPrice || null;
 
   const signal = {
     symbol,
@@ -466,7 +513,7 @@ async function evaluateSignal(
     mtfHistogramValues: mtf.histogramValues,
     mtfPreviousHistogramValues: mtf.previousHistogramValues,
     mtfAligned: mtf.aligned,
-    mtfAlignmentFlip: mtf.alignmentFlip,
+    mtfAlignmentFlip: effectiveAlignmentFlip,
     mtfFlippedBullish: mtf.flippedBullish,
     mtfCompletingFlips: mtf.completingFlips,
     mtfFlipCandleTimes: mtf.flipCandleTimes,
