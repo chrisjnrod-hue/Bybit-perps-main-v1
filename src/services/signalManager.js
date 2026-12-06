@@ -1,5 +1,5 @@
 const config = require('../config');
-const { getMtfState, setMtfState, recordSignal } = require('../db');
+const { getMtfState, setMtfState } = require('../db');
 const { evaluateMtfAlignment } = require('./mtfAlignment');
 const { sma } = require('./ma');
 const { macdSeries, macdHistogram } = require('./macd');
@@ -85,6 +85,10 @@ function getCurrentPrice(ticker, latestDailyCandle) {
   return Number(latestDailyCandle?.close || latestDailyCandle?.open || 0);
 }
 
+/*
+ * Strict prev candle negative (< 0) and current candle positive (> 0)
+ * evaluated with the current candle's open price.
+ */
 function detectStrictBullishDailyFlip(daily = []) {
   const orderedDaily = sortCandlesAsc(daily);
   if (orderedDaily.length < 27) return false;
@@ -118,12 +122,17 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
     .slice(-8, -1)
     .map((candle) => Number(candle.close || 0));
 
-  if (recentCloses.length < 7 || currentOpen <= 0 || currentPrice <= 0) {
-    return null;
-  }
+  const ma7 =
+    recentCloses.length >= 7 ? sma(recentCloses, 7) : null;
 
-  const ma7 = sma(recentCloses, 7);
-  const openAndPriceAboveMa7 = currentOpen > ma7 && currentPrice > ma7;
+  const openAndPriceAboveMa7 =
+    ma7 !== null &&
+    Number.isFinite(ma7) &&
+    currentOpen > 0 &&
+    currentPrice > 0 &&
+    currentOpen > ma7 &&
+    currentPrice > ma7;
+
   const positiveFlip = detectStrictBullishDailyFlip(orderedDaily);
 
   if (!openAndPriceAboveMa7 && !positiveFlip) return null;
@@ -299,7 +308,7 @@ async function evaluateSignal(
     dailyCandleTime,
     currentOpen: Number(latestDailyCandle?.open || 0),
     currentPrice: getCurrentPrice(ticker, latestDailyCandle),
-    ma7: sma(recentCloses, 7),
+    ma7: recentCloses.length >= 7 ? sma(recentCloses, 7) : null,
     openAndPriceAboveMa7: false,
     positiveFlip: false,
     reason:
@@ -389,7 +398,7 @@ async function evaluateSignal(
     dailyHistogramDirection,
     macdFlip: positiveFlip,
     openAboveMa7: openAndPriceAboveMa7,
-    priceAboveMa7: currentPrice > ma7,
+    priceAboveMa7: ma7 !== null && Number.isFinite(ma7) ? currentPrice > ma7 : false,
 
     customScore: customRating.score,
     customScoreLabel: customRating.label,
@@ -428,10 +437,7 @@ async function evaluateSignal(
         : 'stable'
   };
 
-  await Promise.all([
-    setMtfState(symbol, 'D', mtf.status),
-    recordSignal(signal)
-  ]);
+  await setMtfState(symbol, 'D', mtf.status);
 
   return signal;
 }
