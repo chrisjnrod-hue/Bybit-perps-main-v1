@@ -7,7 +7,6 @@ const TF_ORDER = {
   '60': 3,
   '240': 4
 };
-const HIST_EPSILON = 1e-7;
 
 function normalizeEpochMs(raw) {
   const num = Number(raw || 0);
@@ -28,8 +27,7 @@ function getCandleTimestamp(candle) {
 function sortCandlesAsc(candles) {
   if (!Array.isArray(candles)) return [];
   return [...candles].sort(
-    (a, b) => (getCandleTimestamp(a) || 0) -
-      (getCandleTimestamp(b) || 0)
+    (a, b) => (getCandleTimestamp(a) || 0) - (getCandleTimestamp(b) || 0)
   );
 }
 
@@ -60,34 +58,10 @@ function getLastCandleOpen(candles) {
   return Number.isFinite(open) && open > 0 ? open : null;
 }
 
-function hasValidCandleActivity(candle) {
-  if (!candle) return false;
-
-  const open = Number(candle.open ?? 0);
-  const high = Number(candle.high ?? 0);
-  const low = Number(candle.low ?? 0);
-  const close = Number(candle.close ?? 0);
-  const volume = Number(
-    candle.volume ?? candle.v ?? candle.turnover ?? 0
-  );
-
-  if (!Number.isFinite(open) || open <= 0) return false;
-
-  const hasRange =
-    Number.isFinite(high) &&
-    Number.isFinite(low) &&
-    Number.isFinite(close) &&
-    (high > low || close !== open);
-
-  const hasVolume = Number.isFinite(volume) && volume > 0;
-
-  return hasVolume || hasRange;
-}
-
 function directionFromHistogram(histogram) {
   if (histogram === null) return 'neutral';
-  if (histogram > HIST_EPSILON) return 'bullish';
-  if (histogram < -HIST_EPSILON) return 'negative';
+  if (histogram > 0) return 'bullish';
+  if (histogram < 0) return 'negative';
   return 'neutral';
 }
 
@@ -110,12 +84,14 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
 
   for (const timeframe of REQUIRED_MTF_TFS) {
     const candles = sortCandlesAsc(candlesByTf[timeframe]);
-    const lastCandle = getLastCandle(candles);
 
+    // Active candle: calculate MACD with its open price.
     const currentHistogram = getHistogram(candles, {
       useOpenForLastCandle: true
     });
 
+    // Previous candle: exclude the active candle and calculate strictly
+    // from historical closed values.
     const previousHistogram =
       candles.length >= 27
         ? getHistogram(candles.slice(0, -1), {
@@ -135,17 +111,18 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     candleTimes[timeframe] = lastCandleTime;
     activeOpenPrices[timeframe] = activeOpenPrice;
 
-    const flippedOnCurrentOpen =
+    // Strict flip rule: prior MACD candle closed negative (< 0) and
+    // current candle at open price flipped positive (> 0).
+    const strictCandleFlip =
       previousHistogram !== null &&
-      previousHistogram < -HIST_EPSILON &&
+      previousHistogram < 0 &&
       currentHistogram !== null &&
-      currentHistogram > HIST_EPSILON &&
+      currentHistogram > 0 &&
       currentDirection === 'bullish' &&
       lastCandleTime !== null &&
-      activeOpenPrice !== null &&
-      hasValidCandleActivity(lastCandle);
+      activeOpenPrice !== null;
 
-    if (flippedOnCurrentOpen) {
+    if (strictCandleFlip) {
       flippedBullish.push(timeframe);
       flipCandleTimes[timeframe] = lastCandleTime;
       flipOpenPrices[timeframe] = activeOpenPrice;
@@ -153,20 +130,22 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
   }
 
   const bullishCount = REQUIRED_MTF_TFS.filter(
-    timeframe => values[timeframe] === 'bullish'
+    (timeframe) => values[timeframe] === 'bullish'
   ).length;
 
   const negativeCount = REQUIRED_MTF_TFS.filter(
-    timeframe => values[timeframe] === 'negative'
+    (timeframe) => values[timeframe] === 'negative'
   ).length;
 
   const neutralCount = REQUIRED_MTF_TFS.filter(
-    timeframe => values[timeframe] === 'neutral'
+    (timeframe) => values[timeframe] === 'neutral'
   ).length;
 
   const aligned = bullishCount === REQUIRED_MTF_TFS.length;
+  const wasPreviouslyAligned = previousSnapshot?.aligned === true;
 
   let status = 'mixed';
+
   if (aligned) {
     status = 'bullish';
   } else if (negativeCount === REQUIRED_MTF_TFS.length) {
@@ -175,47 +154,40 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     status = 'neutral';
   }
 
-  // Only strict current-open negative-to-positive flips are candidates.
-  // Existing/deduplicated flip keys are excluded.
-  const flipCandidates = flippedBullish
-    .map(timeframe => ({
+  // Isolate strictly the single latest timeframe & candle that flipped positive.
+  const strictFlipCandidates = flippedBullish
+    .filter((timeframe) => values[timeframe] === 'bullish')
+    .map((timeframe) => ({
       timeframe,
       candleTime: flipCandleTimes[timeframe],
       openPrice: flipOpenPrices[timeframe],
       flipKey: `${timeframe}:${flipCandleTimes[timeframe]}`
     }))
-    .filter(candidate =>
-      candidate.candleTime !== null &&
-      candidate.openPrice !== null &&
-      !seenFlipKeys.has(candidate.flipKey)
-    )
     .sort((a, b) => {
-      if (a.candleTime !== b.candleTime) {
-        return b.candleTime - a.candleTime;
+      if ((b.candleTime || 0) !== (a.candleTime || 0)) {
+        return (b.candleTime || 0) - (a.candleTime || 0);
       }
 
-      return (
-        (TF_ORDER[b.timeframe] || 0) -
-        (TF_ORDER[a.timeframe] || 0)
-      );
+      return (TF_ORDER[b.timeframe] || 0) - (TF_ORDER[a.timeframe] || 0);
     });
 
-  const completingFlip = flipCandidates[0] || null;
-  const alignmentFlip = aligned && completingFlip !== null;
+  const latestFlippedBullish = strictFlipCandidates[0] || null;
+  const completingFlips = latestFlippedBullish
+    ? [latestFlippedBullish.timeframe]
+    : [];
+
+  const isNewUnseenFlip =
+    latestFlippedBullish !== null &&
+    !seenFlipKeys.has(latestFlippedBullish.flipKey);
+
+  const alignmentFlip =
+    aligned &&
+    !wasPreviouslyAligned &&
+    isNewUnseenFlip;
 
   const nextEmittedFlipKeys = new Set(seenFlipKeys);
-  if (alignmentFlip) {
-    nextEmittedFlipKeys.add(completingFlip.flipKey);
-  }
-
-  if (aligned && !alignmentFlip) {
-    console.log(
-      `[mtfAlignment][Diag] aligned=true but alignmentFlip=false: ` +
-      `flippedBullish=${JSON.stringify(flippedBullish)}, ` +
-      `seenCount=${seenFlipKeys.size}, ` +
-      `hists=${JSON.stringify(histogramValues)}, ` +
-      `prevHists=${JSON.stringify(previousHistogramValues)}`
-    );
+  if (aligned && latestFlippedBullish) {
+    nextEmittedFlipKeys.add(latestFlippedBullish.flipKey);
   }
 
   return {
@@ -229,17 +201,15 @@ function evaluateMtfAlignment(candlesByTf = {}, previousSnapshot = null) {
     aligned,
     alignmentFlip,
     flippedBullish,
-    completingFlips: completingFlip
-      ? [completingFlip.timeframe]
-      : [],
+    completingFlips,
     flipCandleTimes,
     flipOpenPrices,
     latestFlippedBullishTimeframe:
-      completingFlip?.timeframe || null,
+      latestFlippedBullish?.timeframe || null,
     latestFlipCandleTime:
-      completingFlip?.candleTime || null,
+      latestFlippedBullish?.candleTime || null,
     latestFlipOpenPrice:
-      completingFlip?.openPrice || null,
+      latestFlippedBullish?.openPrice || null,
     emittedFlipKeys: [...nextEmittedFlipKeys],
     bullish: bullishCount,
     negative: negativeCount,
