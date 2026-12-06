@@ -161,12 +161,15 @@ function persistentNotificationKey(type, signal) {
   return `${type}:${dailySignalKey(signal)}`;
 }
 
-async function sendTelegramBlock(text, dedupeKey) {
+async function sendTelegramBlock(text, dedupeKey, ttlMs = null) {
   if (!text) return null;
 
   return sendTelegramMessage(text, {
     dedupeKey,
-    ttlMs: Number(config.TELEGRAM_DEDUPE_TTL_MS || 60000)
+    ttlMs:
+      ttlMs !== null
+        ? ttlMs
+        : Number(config.TELEGRAM_DEDUPE_TTL_MS || 60000)
   });
 }
 
@@ -208,9 +211,16 @@ async function getDailyRoot(symbol) {
   const dailyCandleTime =
     Number(latestDailyCandle?.open_time || 0) || null;
 
+  const fallbackPrice = Number(
+    marketData?.lastPrice ||
+      latestDailyCandle?.close ||
+      latestDailyCandle?.open ||
+      0
+  );
+
   const root = detectDailyRootSignal(dailyCandles, {
     symbol,
-    lastPrice: marketData.lastPrice
+    lastPrice: fallbackPrice
   });
 
   return {
@@ -490,11 +500,18 @@ async function evaluateSymbol(
     const dailyCandleTime =
       Number(latestDailyCandle?.open_time || 0) || null;
 
+    const fallbackPrice = Number(
+      marketData?.lastPrice ||
+        latestDailyCandle?.close ||
+        latestDailyCandle?.open ||
+        0
+    );
+
     const detectedRoot = detectDailyRootSignal(
       dailyCandles,
       {
         symbol,
-        lastPrice: marketData.lastPrice
+        lastPrice: fallbackPrice
       }
     );
 
@@ -562,7 +579,10 @@ async function evaluateSymbol(
           ...mtfCandles,
           D: dailyCandles
         },
-        marketData,
+        {
+          ...marketData,
+          lastPrice: fallbackPrice
+        },
         {
           monitorActiveRoot: true,
           activeRootDailyCandleTime:
@@ -806,75 +826,29 @@ async function sendRootSummary(roots, scanType) {
     summaryKey: rootSummaryKey(root)
   }));
 
-  if (scanType === 'startup') {
-    if (summaryRoots.length === 0) return [];
-
-    const chunks =
-      formatSummaryTelegramChunks(summaryRoots);
-
-    const batchKey = `${scanType}:${Date.now()}`;
-    let allChunksSent = true;
-
-    for (let index = 0; index < chunks.length; index++) {
-      const result = await sendTelegramBlock(
-        chunks[index],
-        `${batchKey}:chunk:${index}`
+  if (summaryRoots.length === 0) {
+    if (scanType !== 'startup') {
+      const hourlyBucket = new Date().toISOString().slice(0, 13);
+      await sendTelegramBlock(
+        'No new signals at this time interval.',
+        `no-new-root:${scanType}:${hourlyBucket}`
       );
-
-      if (!result) allChunksSent = false;
-
-      if (config.TELEGRAM_SEND_DELAY_MS > 0) {
-        await delay(config.TELEGRAM_SEND_DELAY_MS);
-      }
     }
-
-    if (!allChunksSent) return [];
-
-    await Promise.all(
-      summaryRoots.map((root) =>
-        markNotificationSent(
-          root.summaryKey,
-          root.symbol,
-          root.dailyCandleTime,
-          root.reason
-        )
-      )
-    );
-
-    return summaryRoots;
-  }
-
-  const sentChecks = await Promise.all(
-    summaryRoots.map((root) => notificationWasSent(root.summaryKey))
-  );
-  const unseenRoots = summaryRoots.filter((_, idx) => !sentChecks[idx]);
-
-  if (unseenRoots.length === 0) {
-    const hourlyBucket =
-      new Date().toISOString().slice(0, 13);
-
-    await sendTelegramBlock(
-      'No new signals at this time interval.',
-      `no-new-root:${scanType}:${hourlyBucket}`
-    );
-
     return [];
   }
 
-  const chunks =
-    formatSummaryTelegramChunks(unseenRoots);
-
-  const batchKey =
-    `${scanType}:${unseenRoots
-      .map((root) => root.summaryKey)
-      .join('|')}`;
-
+  // Output all valid 1D root signals for the scan without filtering out
+  // previously recorded keys on the same daily candle.
+  const chunks = formatSummaryTelegramChunks(summaryRoots);
+  const scanSlot = Math.floor(Date.now() / 5000);
+  const batchKey = `${scanType}:${scanSlot}`;
   let allChunksSent = true;
 
   for (let index = 0; index < chunks.length; index++) {
     const result = await sendTelegramBlock(
       chunks[index],
-      `${batchKey}:chunk:${index}`
+      `${batchKey}:${summaryRoots.length}:chunk:${index}`,
+      4000
     );
 
     if (!result) allChunksSent = false;
@@ -887,7 +861,7 @@ async function sendRootSummary(roots, scanType) {
   if (!allChunksSent) return [];
 
   await Promise.all(
-    unseenRoots.map((root) =>
+    summaryRoots.map((root) =>
       markNotificationSent(
         root.summaryKey,
         root.symbol,
@@ -897,13 +871,9 @@ async function sendRootSummary(roots, scanType) {
     )
   );
 
-  return unseenRoots;
+  return summaryRoots;
 }
 
-/*
- * Evaluate every discovered symbol in parallel for the 1D root criteria
- * (positiveFlip OR openAndPriceAboveMa7) while preserving input order.
- */
 async function collectCurrentRoots(symbolList) {
   let checked = 0;
   let macdFlipMatches = 0;
@@ -951,8 +921,8 @@ async function collectCurrentRoots(symbolList) {
         }
 
         const rootToMonitor =
-          (activeMatchesDailyCandle && activeRoot.root) ||
           currentRoot ||
+          (activeMatchesDailyCandle && activeRoot.root) ||
           (persistedMatchesDailyCandle
             ? {
                 symbol,
