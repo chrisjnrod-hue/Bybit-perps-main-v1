@@ -10,6 +10,7 @@ const {
   saveKline,
   saveKlines,
   countOpenTrades,
+  recordSignal,
   notificationWasSent,
   markNotificationSent,
   purgeStaleCache
@@ -57,32 +58,10 @@ const ROOT_SUMMARY_PREFIX = 'root-summary';
 const ALIGNMENT_PREFIX = 'mtf-alignment';
 const RECOMMENDATION_PREFIX = 'recommendation';
 
-const MARKET_DATA_CACHE_TTL_MS = Math.max(
-  250,
-  Number(config.MARKET_DATA_CACHE_TTL_MS || 1000)
-);
-const EVALUATION_DEBOUNCE_MS = Math.max(
-  25,
-  Number(config.EVALUATION_DEBOUNCE_MS || 75)
-);
-const TRADE_RANKING_WINDOW_MS = Math.max(
-  100,
-  Number(config.TRADE_RANKING_WINDOW_MS || 250)
-);
+const MARKET_DATA_CACHE_TTL_MS = 1000;
+const EVALUATION_DEBOUNCE_MS = 300;
+const TRADE_RANKING_WINDOW_MS = 1000;
 const BOUNDARY_SETTLE_BUFFER_MS = 1500;
-
-const SCAN_CONCURRENCY = Math.max(
-  1,
-  Number(config.SCAN_CONCURRENCY || 20)
-);
-const EVAL_CONCURRENCY = Math.max(
-  1,
-  Number(config.EVAL_CONCURRENCY || 16)
-);
-const UPSERT_CONCURRENCY = Math.max(
-  1,
-  Number(config.UPSERT_CONCURRENCY || 25)
-);
 
 let bootstrapped = false;
 let startupReady = false;
@@ -101,32 +80,9 @@ const bufferedKlines = new Map();
 const tradeCandidates = new Map();
 const activeRoots = new Map();
 const evaluatingSymbols = new Set();
-const reevaluateSymbols = new Set();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function mapWithConcurrency(items, concurrency, workerFn) {
-  if (!Array.isArray(items) || items.length === 0) return [];
-  const limit = Math.max(1, Math.min(concurrency, items.length));
-  const results = new Array(items.length);
-  let cursor = 0;
-
-  async function worker() {
-    while (true) {
-      const index = cursor++;
-      if (index >= items.length) return;
-      try {
-        results[index] = await workerFn(items[index], index);
-      } catch (error) {
-        results[index] = null;
-      }
-    }
-  }
-
-  await Promise.all(Array.from({ length: limit }, () => worker()));
-  return results;
 }
 
 function isBoundaryScanEnabled() {
@@ -134,11 +90,9 @@ function isBoundaryScanEnabled() {
     return config.ENABLE_BOUNDARY_SCAN;
   }
 
-  return (
-    String(config.ENABLE_BOUNDARY_SCAN || '')
-      .trim()
-      .toLowerCase() === 'true'
-  );
+  return String(config.ENABLE_BOUNDARY_SCAN || '')
+    .trim()
+    .toLowerCase() === 'true';
 }
 
 function hasLiveAccountConfig() {
@@ -156,9 +110,17 @@ function dailySignalKey(signal) {
 
 function persistentNotificationKey(type, signal) {
   if (type === ALIGNMENT_PREFIX) {
-    const flipTf = signal.mtfLatestFlippedBullish || 'none';
-    const flipTime = Number(signal.mtfLatestFlipCandleTime || 0);
-    const flipOpenPrice = Number(signal.mtfLatestFlipOpenPrice || 0);
+    const flipTf =
+      signal.mtfLatestFlippedBullish ||
+      'none';
+
+    const flipTime = Number(
+      signal.mtfLatestFlipCandleTime || 0
+    );
+
+    const flipOpenPrice = Number(
+      signal.mtfLatestFlipOpenPrice || 0
+    );
 
     return [
       type,
@@ -206,10 +168,7 @@ async function getCandles(symbol, timeframe) {
 }
 
 async function getDailyRoot(symbol) {
-  const [dailyCandles, marketData] = await Promise.all([
-    getCandles(symbol, 'D'),
-    getMarketDataCached(symbol)
-  ]);
+  const dailyCandles = await getCandles(symbol, 'D');
 
   if (!Array.isArray(dailyCandles) || dailyCandles.length < 8) {
     return null;
@@ -219,9 +178,10 @@ async function getDailyRoot(symbol) {
   const dailyCandleTime =
     Number(latestDailyCandle?.open_time || 0) || null;
 
+  const marketData = await getMarketDataCached(symbol);
   const root = detectDailyRootSignal(dailyCandles, {
     symbol,
-    lastPrice: marketData?.lastPrice
+    lastPrice: marketData.lastPrice
   });
 
   return {
@@ -234,7 +194,7 @@ async function getDailyRoot(symbol) {
 
 /*
  * Restore roots already recorded for the currently stored daily candle.
- * This only restores monitoring state; it does not filter which symbols
+ * This only restores monitoring state; it does not determine which symbols
  * are scanned for current 1D criteria.
  */
 async function getPersistedRootsForCurrentDailyCandles(symbolList) {
@@ -272,6 +232,7 @@ async function getPersistedRootsForCurrentDailyCandles(symbolList) {
       ])
     );
   } catch (error) {
+    // Recovery is useful, but a query failure should not stop current scans.
     console.warn(
       '[strategyEngine] Could not restore current-day roots:',
       error.message
@@ -294,10 +255,17 @@ function alertData(signal, marketData) {
     tvScoreAvailable: signal.tvScoreAvailable,
     mtfStatus: signal.mtfStatus,
     mtfValues: signal.mtfValues,
-    mtfLatestFlippedBullish: signal.mtfLatestFlippedBullish,
-    mtfLatestFlipCandleTime: signal.mtfLatestFlipCandleTime,
-    mtfLatestFlipOpenPrice: signal.mtfLatestFlipOpenPrice,
-    price: Number(signal.price || marketData.lastPrice || 0),
+    mtfLatestFlippedBullish:
+      signal.mtfLatestFlippedBullish,
+    mtfLatestFlipCandleTime:
+      signal.mtfLatestFlipCandleTime,
+    mtfLatestFlipOpenPrice:
+      signal.mtfLatestFlipOpenPrice,
+    price: Number(
+      signal.price ||
+        marketData.lastPrice ||
+        0
+    ),
     volume24h: Number(marketData.volume24hUsd || 0),
     spreadPct: Number(marketData.spreadPct || 0),
     liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
@@ -307,7 +275,10 @@ function alertData(signal, marketData) {
   };
 }
 
-function shouldEmitMtfAlignmentAlert(signal) {
+function shouldEmitMtfAlignmentAlert(
+  signal,
+  rootDiscovered = false
+) {
   if (!signal?.symbol) return false;
 
   const aligned =
@@ -316,10 +287,11 @@ function shouldEmitMtfAlignmentAlert(signal) {
 
   if (!aligned) return false;
 
-  // Strict MTF alignment alert:
-  // All MTF TFs must be bullish, and the single last TF/candle to flip
-  // must have closed negative on the previous MACD candle and flipped
-  // positive at open price on the current candle.
+  // If all MTFs are already aligned when a new 1D root is discovered,
+  // send the discovery-time alignment alert.
+  if (rootDiscovered) return true;
+
+  // For an already-monitored root, require a real completing MTF flip.
   return (
     signal.mtfAlignmentFlip === true &&
     Boolean(signal.mtfLatestFlippedBullish) &&
@@ -328,19 +300,33 @@ function shouldEmitMtfAlignmentAlert(signal) {
   );
 }
 
-async function maybeSendAlignmentAlert(signal, marketData) {
-  if (!shouldEmitMtfAlignmentAlert(signal)) {
+async function maybeSendAlignmentAlert(
+  signal,
+  marketData,
+  rootDiscovered = false
+) {
+  if (
+    !shouldEmitMtfAlignmentAlert(
+      signal,
+      rootDiscovered
+    )
+  ) {
     return false;
   }
 
-  const key = persistentNotificationKey(ALIGNMENT_PREFIX, signal);
+  const key = persistentNotificationKey(
+    ALIGNMENT_PREFIX,
+    signal
+  );
 
   if (await notificationWasSent(key)) {
     return false;
   }
 
   const result = await sendTelegramBlock(
-    formatMtfAlignmentAlert(alertData(signal, marketData)),
+    formatMtfAlignmentAlert(
+      alertData(signal, marketData)
+    ),
     key
   );
 
@@ -382,12 +368,18 @@ function queueTradeCandidate(signal, marketData) {
 }
 
 async function flushTradeCandidateQueue() {
-  const candidates = rankTradeCandidates([...tradeCandidates.values()]);
+  const candidates = rankTradeCandidates(
+    [...tradeCandidates.values()]
+  );
+
   tradeCandidates.clear();
 
   for (const candidate of candidates) {
     const { signal, market } = candidate;
-    const key = persistentNotificationKey(RECOMMENDATION_PREFIX, signal);
+    const key = persistentNotificationKey(
+      RECOMMENDATION_PREFIX,
+      signal
+    );
 
     try {
       if (await notificationWasSent(key)) {
@@ -450,35 +442,39 @@ async function flushTradeCandidateQueue() {
 
 async function evaluateSymbol(
   symbol,
-  { sendAlerts = true, discoveredRoot = null } = {}
+  {
+    sendAlerts = true,
+    discoveredRoot = null
+  } = {}
 ) {
   if (evaluatingSymbols.has(symbol)) {
-    reevaluateSymbols.add(symbol);
     return null;
   }
 
   evaluatingSymbols.add(symbol);
 
   try {
-    // Fetch all timeframes and market data in parallel for minimum latency.
-    const [dailyCandles, marketData, ...mtfResults] = await Promise.all([
-      getCandles(symbol, 'D'),
-      getMarketDataCached(symbol),
-      ...MTF_TIMEFRAMES.map((tf) => getCandles(symbol, tf))
-    ]);
+    const dailyCandles = await getCandles(symbol, 'D');
 
     if (!Array.isArray(dailyCandles) || dailyCandles.length < 8) {
       return null;
     }
 
-    const latestDailyCandle = dailyCandles[dailyCandles.length - 1];
+    const latestDailyCandle =
+      dailyCandles[dailyCandles.length - 1];
+
     const dailyCandleTime =
       Number(latestDailyCandle?.open_time || 0) || null;
 
-    const detectedRoot = detectDailyRootSignal(dailyCandles, {
-      symbol,
-      lastPrice: marketData?.lastPrice
-    });
+    const marketData = await getMarketDataCached(symbol);
+
+    const detectedRoot = detectDailyRootSignal(
+      dailyCandles,
+      {
+        symbol,
+        lastPrice: marketData.lastPrice
+      }
+    );
 
     let activeRoot = activeRoots.get(symbol);
 
@@ -497,8 +493,11 @@ async function evaluateSymbol(
       Number(discoveredRoot.dailyCandleTime || 0) ===
         Number(dailyCandleTime || 0);
 
+    let rootDiscovered = false;
     let candidateRoot = activeRoot;
 
+    // Use the root discovered by the scan instead of discarding it and
+    // relying on the root criteria to pass again during dispatch.
     if (!candidateRoot && suppliedRootMatchesDailyCandle) {
       candidateRoot = {
         dailyCandleTime,
@@ -510,8 +509,11 @@ async function evaluateSymbol(
       };
 
       activeRoots.set(symbol, candidateRoot);
+      rootDiscovered =
+        discoveredRoot.newlyDiscovered === true;
     }
 
+    // Ordinary WS/live evaluations can discover and latch roots too.
     if (!candidateRoot && detectedRoot) {
       candidateRoot = {
         dailyCandleTime,
@@ -519,16 +521,23 @@ async function evaluateSymbol(
       };
 
       activeRoots.set(symbol, candidateRoot);
+      rootDiscovered = true;
     }
 
+    // Continue monitoring a latched root even if its 1D criterion has since
+    // become false. Do not monitor symbols without a root for this daily candle.
     if (!candidateRoot) {
       return null;
     }
 
     const mtfCandles = {};
-    MTF_TIMEFRAMES.forEach((timeframe, idx) => {
-      mtfCandles[timeframe] = mtfResults[idx] || [];
-    });
+
+    for (const timeframe of MTF_TIMEFRAMES) {
+      mtfCandles[timeframe] = await getCandles(
+        symbol,
+        timeframe
+      );
+    }
 
     let signal = null;
 
@@ -542,8 +551,10 @@ async function evaluateSymbol(
         marketData,
         {
           monitorActiveRoot: true,
-          activeRootDailyCandleTime: candidateRoot.dailyCandleTime,
-          activeRootReason: candidateRoot.root.reason
+          activeRootDailyCandleTime:
+            candidateRoot.dailyCandleTime,
+          activeRootReason:
+            candidateRoot.root.reason
         }
       );
     } catch (error) {
@@ -556,8 +567,14 @@ async function evaluateSymbol(
 
     if (!signal) return null;
 
+    await recordSignal(signal);
+
     if (sendAlerts) {
-      await maybeSendAlignmentAlert(signal, marketData);
+      await maybeSendAlignmentAlert(
+        signal,
+        marketData,
+        rootDiscovered
+      );
 
       if (hasLiveAccountConfig()) {
         queueTradeCandidate(signal, marketData);
@@ -571,11 +588,6 @@ async function evaluateSymbol(
     };
   } finally {
     evaluatingSymbols.delete(symbol);
-
-    if (reevaluateSymbols.has(symbol)) {
-      reevaluateSymbols.delete(symbol);
-      scheduleSymbolEvaluation(symbol);
-    }
   }
 }
 
@@ -585,7 +597,10 @@ function normalizeWsCandle(msg) {
 
   return {
     open_time: Number(
-      candle.start || candle.t || candle.open_time || 0
+      candle.start ||
+        candle.t ||
+        candle.open_time ||
+        0
     ),
     open: Number(candle.open || candle.o || 0),
     high: Number(candle.high || candle.h || 0),
@@ -615,7 +630,8 @@ async function handleKline(msg) {
   const candle = normalizeWsCandle(msg);
   if (!candle?.open_time) return;
 
-  const bufferKey = `${details.symbol}:${details.timeframe}`;
+  const bufferKey =
+    `${details.symbol}:${details.timeframe}`;
 
   if (seedingHistory) {
     const previous = bufferedKlines.get(bufferKey);
@@ -635,12 +651,16 @@ async function handleKline(msg) {
   }
 
   try {
-    await saveKline(details.symbol, details.timeframe, candle);
+    await saveKline(
+      details.symbol,
+      details.timeframe,
+      candle
+    );
 
     scheduleSymbolEvaluation(details.symbol);
 
     if (details.timeframe === 'D') {
-      void syncOpenTradesFromMarket();
+      await syncOpenTradesFromMarket();
     }
   } catch (error) {
     console.error(
@@ -688,37 +708,28 @@ function handleMarketUpdate(symbol) {
 }
 
 /*
- * fetchAllSymbols() provides the complete Bybit active linear USDT perpetual
- * universe without any secondary symbol filters.
+ * fetchAllSymbols() already provides the Bybit active linear USDT perpetual
+ * universe. Do not apply a second symbol filter here.
  */
 async function discoverSymbols() {
   const instruments = await fetchAllSymbols();
-
-  const normalized = [];
-  const seen = new Set();
 
   for (const instrument of instruments) {
     const symbol = String(instrument?.symbol || '')
       .trim()
       .toUpperCase();
 
-    if (!symbol || seen.has(symbol)) continue;
-    seen.add(symbol);
-    normalized.push({
-      symbol,
-      base: instrument.base || symbol.replace(/USDT(\.P)?$/i, ''),
-      quote: instrument.quote || 'USDT'
-    });
-  }
+    if (!symbol) continue;
 
-  await mapWithConcurrency(
-    normalized,
-    UPSERT_CONCURRENCY,
-    async (item) => {
-      await upsertSymbol(item.symbol, item.base, item.quote, 'active');
-      symbols.add(item.symbol);
-    }
-  );
+    await upsertSymbol(
+      symbol,
+      instrument.base || symbol.replace(/USDT(\.P)?$/i, ''),
+      instrument.quote || 'USDT',
+      'active'
+    );
+
+    symbols.add(symbol);
+  }
 
   if (symbols.size === 0) {
     throw new Error(
@@ -734,38 +745,67 @@ async function discoverSymbols() {
 }
 
 async function seedHistoricalCandles(symbolList) {
-  const requestedLimit = Number(config.SEED_KLINES_LIMIT || 120);
-  const limit = Math.max(27, Math.min(200, requestedLimit));
-  const concurrency = Math.max(
-    1,
-    Number(config.SEED_CONCURRENCY || 8)
+  const requestedLimit =
+    Number(config.SEED_KLINES_LIMIT || 120);
+
+  const limit = Math.max(
+    27,
+    Math.min(200, requestedLimit)
   );
 
-  await mapWithConcurrency(
-    symbolList,
-    concurrency,
-    async (symbol) => {
-      await Promise.all(
-        TIMEFRAMES.map(async (timeframe) => {
-          try {
-            const candles = await fetchKlines(symbol, timeframe, limit);
-            if (Array.isArray(candles) && candles.length > 0) {
-              await saveKlines(symbol, timeframe, candles);
-            }
-          } catch (error) {
-            console.error(
-              `History seed failed for ${symbol} ${timeframe}:`,
-              error.message
-            );
+  const concurrency = Math.max(
+    1,
+    Number(config.SEED_CONCURRENCY || 1)
+  );
+
+  let cursor = 0;
+
+  async function worker() {
+    while (true) {
+      const index = cursor++;
+      if (index >= symbolList.length) return;
+
+      const symbol = symbolList[index];
+
+      for (const timeframe of TIMEFRAMES) {
+        try {
+          const candles = await fetchKlines(
+            symbol,
+            timeframe,
+            limit
+          );
+
+          if (Array.isArray(candles) && candles.length > 0) {
+            await saveKlines(symbol, timeframe, candles);
           }
-        })
-      );
+        } catch (error) {
+          console.error(
+            `History seed failed for ${symbol} ${timeframe}:`,
+            error.message
+          );
+        }
+      }
     }
+  }
+
+  const workerCount = Math.min(
+    concurrency,
+    symbolList.length
+  );
+
+  await Promise.all(
+    Array.from(
+      { length: workerCount },
+      () => worker()
+    )
   );
 }
 
 function rootSummaryKey(root) {
-  return persistentNotificationKey(ROOT_SUMMARY_PREFIX, root);
+  return persistentNotificationKey(
+    ROOT_SUMMARY_PREFIX,
+    root
+  );
 }
 
 async function sendRootSummary(roots, scanType) {
@@ -777,7 +817,9 @@ async function sendRootSummary(roots, scanType) {
   if (scanType === 'startup') {
     if (summaryRoots.length === 0) return [];
 
-    const chunks = formatSummaryTelegramChunks(summaryRoots);
+    const chunks =
+      formatSummaryTelegramChunks(summaryRoots);
+
     const batchKey = `${scanType}:${Date.now()}`;
     let allChunksSent = true;
 
@@ -796,27 +838,28 @@ async function sendRootSummary(roots, scanType) {
 
     if (!allChunksSent) return [];
 
-    await Promise.all(
-      summaryRoots.map((root) =>
-        markNotificationSent(
-          root.summaryKey,
-          root.symbol,
-          root.dailyCandleTime,
-          root.reason
-        )
-      )
-    );
+    for (const root of summaryRoots) {
+      await markNotificationSent(
+        root.summaryKey,
+        root.symbol,
+        root.dailyCandleTime,
+        root.reason
+      );
+    }
 
     return summaryRoots;
   }
 
-  const seenFlags = await Promise.all(
-    summaryRoots.map((root) => notificationWasSent(root.summaryKey))
-  );
-  const unseenRoots = summaryRoots.filter((_, idx) => !seenFlags[idx]);
+  const unseenRoots = [];
+
+  for (const root of summaryRoots) {
+    if (await notificationWasSent(root.summaryKey)) continue;
+    unseenRoots.push(root);
+  }
 
   if (unseenRoots.length === 0) {
-    const hourlyBucket = new Date().toISOString().slice(0, 13);
+    const hourlyBucket =
+      new Date().toISOString().slice(0, 13);
 
     await sendTelegramBlock(
       'No new signals at this time interval.',
@@ -826,10 +869,13 @@ async function sendRootSummary(roots, scanType) {
     return [];
   }
 
-  const chunks = formatSummaryTelegramChunks(unseenRoots);
-  const batchKey = `${scanType}:${unseenRoots
-    .map((root) => root.summaryKey)
-    .join('|')}`;
+  const chunks =
+    formatSummaryTelegramChunks(unseenRoots);
+
+  const batchKey =
+    `${scanType}:${unseenRoots
+      .map((root) => root.summaryKey)
+      .join('|')}`;
 
   let allChunksSent = true;
 
@@ -848,28 +894,28 @@ async function sendRootSummary(roots, scanType) {
 
   if (!allChunksSent) return [];
 
-  await Promise.all(
-    unseenRoots.map((root) =>
-      markNotificationSent(
-        root.summaryKey,
-        root.symbol,
-        root.dailyCandleTime,
-        root.reason
-      )
-    )
-  );
+  for (const root of unseenRoots) {
+    await markNotificationSent(
+      root.summaryKey,
+      root.symbol,
+      root.dailyCandleTime,
+      root.reason
+    );
+  }
 
   return unseenRoots;
 }
 
 /*
- * Check every discovered symbol in parallel for the current 1D root criteria:
+ * Check every discovered symbol for the current 1D root criteria:
  * - positiveFlip, OR
  * - openAndPriceAboveMa7.
  *
- * No symbol filters are applied here; every symbol in symbolList is scanned.
+ * Persisted/in-memory roots are also returned for MTF monitoring, but only
+ * current criteria matches are marked currentCriteriaMatched for summaries.
  */
 async function collectCurrentRoots(symbolList) {
+  const roots = [];
   let checked = 0;
   let macdFlipMatches = 0;
   let maMatches = 0;
@@ -878,84 +924,78 @@ async function collectCurrentRoots(symbolList) {
   const persistedRoots =
     await getPersistedRootsForCurrentDailyCandles(symbolList);
 
-  const scanned = await mapWithConcurrency(
-    symbolList,
-    SCAN_CONCURRENCY,
-    async (symbol) => {
-      checked += 1;
+  for (const symbol of symbolList) {
+    checked += 1;
 
-      try {
-        const result = await getDailyRoot(symbol);
-        if (!result) return null;
+    try {
+      const result = await getDailyRoot(symbol);
+      if (!result) continue;
 
-        const activeRoot = activeRoots.get(symbol);
+      const activeRoot = activeRoots.get(symbol);
 
-        if (
-          activeRoot &&
-          activeRoot.dailyCandleTime !== result.dailyCandleTime
-        ) {
-          activeRoots.delete(symbol);
-        }
-
-        const currentRoot = result.root;
-        const persistedRoot = persistedRoots.get(symbol);
-
-        const persistedMatchesDailyCandle =
-          persistedRoot &&
-          Number(persistedRoot.dailyCandleTime || 0) ===
-            Number(result.dailyCandleTime || 0);
-
-        const activeMatchesDailyCandle =
-          activeRoot &&
-          Number(activeRoot.dailyCandleTime || 0) ===
-            Number(result.dailyCandleTime || 0);
-
-        if (currentRoot) {
-          if (currentRoot.positiveFlip) macdFlipMatches += 1;
-          if (currentRoot.openAndPriceAboveMa7) maMatches += 1;
-        }
-
-        const rootToMonitor =
-          (activeMatchesDailyCandle && activeRoot.root) ||
-          currentRoot ||
-          (persistedMatchesDailyCandle
-            ? {
-                symbol,
-                dailyCandleTime: result.dailyCandleTime,
-                reason: persistedRoot.reason
-              }
-            : null);
-
-        if (!rootToMonitor) return null;
-
-        const alreadyKnown =
-          Boolean(activeMatchesDailyCandle) ||
-          Boolean(persistedMatchesDailyCandle);
-
-        return {
-          symbol,
-          dailyCandleTime: result.dailyCandleTime,
-          reason: rootToMonitor.reason,
-          root: rootToMonitor,
-          currentCriteriaMatched: Boolean(currentRoot),
-          newlyDiscovered: Boolean(currentRoot) && !alreadyKnown
-        };
-      } catch (error) {
-        errors += 1;
-        console.error(
-          `[strategyEngine] Root scan failed for ${symbol}:`,
-          error.message
-        );
-        return null;
+      if (
+        activeRoot &&
+        activeRoot.dailyCandleTime !== result.dailyCandleTime
+      ) {
+        activeRoots.delete(symbol);
       }
-    }
-  );
 
-  const roots = scanned.filter(Boolean);
+      const currentRoot = result.root;
+      const persistedRoot = persistedRoots.get(symbol);
+
+      const persistedMatchesDailyCandle =
+        persistedRoot &&
+        Number(persistedRoot.dailyCandleTime || 0) ===
+          Number(result.dailyCandleTime || 0);
+
+      const activeMatchesDailyCandle =
+        activeRoot &&
+        Number(activeRoot.dailyCandleTime || 0) ===
+          Number(result.dailyCandleTime || 0);
+
+      if (currentRoot) {
+        if (currentRoot.positiveFlip) macdFlipMatches += 1;
+        if (currentRoot.openAndPriceAboveMa7) maMatches += 1;
+      }
+
+      const rootToMonitor =
+        (activeMatchesDailyCandle && activeRoot.root) ||
+        currentRoot ||
+        (persistedMatchesDailyCandle
+          ? {
+              symbol,
+              dailyCandleTime: result.dailyCandleTime,
+              reason: persistedRoot.reason
+            }
+          : null);
+
+      if (!rootToMonitor) continue;
+
+      const alreadyKnown =
+        Boolean(activeMatchesDailyCandle) ||
+        Boolean(persistedMatchesDailyCandle);
+
+      roots.push({
+        symbol,
+        dailyCandleTime: result.dailyCandleTime,
+        reason: rootToMonitor.reason,
+        root: rootToMonitor,
+        currentCriteriaMatched: Boolean(currentRoot),
+        newlyDiscovered:
+          Boolean(currentRoot) && !alreadyKnown
+      });
+    } catch (error) {
+      errors += 1;
+      console.error(
+        `[strategyEngine] Root scan failed for ${symbol}:`,
+        error.message
+      );
+    }
+  }
 
   console.log(
     `[strategyEngine] Root scan checked=${checked}, ` +
-      `uniqueRoots=${roots.length}, ` +
+      `currentMatches=${macdFlipMatches + maMatches > 0 ? 'see unique roots' : 0}, ` +
       `MACD-flip=${macdFlipMatches}, above-7MA=${maMatches}, errors=${errors}.`
   );
 
@@ -963,26 +1003,28 @@ async function collectCurrentRoots(symbolList) {
 }
 
 async function dispatchRoots(roots) {
-  await mapWithConcurrency(
-    roots,
-    EVAL_CONCURRENCY,
-    async (root) => {
-      try {
-        await evaluateSymbol(root.symbol, {
-          discoveredRoot: root
-        });
-      } catch (error) {
-        console.error(
-          `MTF evaluation failed for ${root.symbol}:`,
-          error.message
-        );
+  for (const root of roots) {
+    try {
+      await evaluateSymbol(root.symbol, {
+        discoveredRoot: root
+      });
+
+      if (config.TELEGRAM_SEND_DELAY_MS > 0) {
+        await delay(config.TELEGRAM_SEND_DELAY_MS);
       }
+    } catch (error) {
+      console.error(
+        `MTF evaluation failed for ${root.symbol}:`,
+        error.message
+      );
     }
-  );
+  }
 }
 
 function currentCriteriaRoots(roots) {
-  return (roots || []).filter((root) => root.currentCriteriaMatched);
+  return (roots || []).filter(
+    (root) => root.currentCriteriaMatched
+  );
 }
 
 async function runInitialScan(symbolList) {
@@ -991,11 +1033,15 @@ async function runInitialScan(symbolList) {
   try {
     const roots = await collectCurrentRoots(symbolList);
 
-    // Run summary notification and MTF evaluation concurrently.
-    await Promise.all([
-      sendRootSummary(currentCriteriaRoots(roots), 'startup'),
-      dispatchRoots(roots)
-    ]);
+    // Summary contains current criterion matches, not stale restored roots.
+    await sendRootSummary(
+      currentCriteriaRoots(roots),
+      'startup'
+    );
+
+    // Dispatch current and restored roots so active same-day MTF monitoring
+    // starts even if the 1D condition has since stopped passing.
+    await dispatchRoots(roots);
   } finally {
     batchScanRunning = false;
   }
@@ -1012,10 +1058,12 @@ async function runBoundaryScan() {
 
     const roots = await collectCurrentRoots([...symbols]);
 
-    await Promise.all([
-      sendRootSummary(currentCriteriaRoots(roots), 'boundary'),
-      dispatchRoots(roots)
-    ]);
+    await sendRootSummary(
+      currentCriteriaRoots(roots),
+      'boundary'
+    );
+
+    await dispatchRoots(roots);
   } catch (error) {
     console.error('Boundary scan failed:', error);
   } finally {
@@ -1037,18 +1085,15 @@ async function drainDeferredSymbols() {
   const pending = [...deferredSymbols];
   deferredSymbols.clear();
 
-  await mapWithConcurrency(
-    pending,
-    EVAL_CONCURRENCY,
-    async (symbol) => {
-      await processSymbol(symbol);
-    }
-  );
+  for (const symbol of pending) {
+    void processSymbol(symbol);
+  }
 }
 
 function resolveBoundaryScanTimeframe() {
   const configuredMs = Number(
-    config.BOUNDARY_SCAN_INTERVAL_MS || 15 * 60 * 1000
+    config.BOUNDARY_SCAN_INTERVAL_MS ||
+      15 * 60 * 1000
   );
 
   const exact = Object.entries(BYBIT_TF_MS).find(
@@ -1070,7 +1115,8 @@ function resolveBoundaryScanTimeframe() {
 
 function nextWallClockBoundaryDelayMs(timeframe = '15') {
   const intervalMs =
-    BYBIT_TF_MS[String(timeframe)] || BYBIT_TF_MS['15'];
+    BYBIT_TF_MS[String(timeframe)] ||
+    BYBIT_TF_MS['15'];
 
   const now = Date.now();
   const remainder = now % intervalMs;
@@ -1079,7 +1125,8 @@ function nextWallClockBoundaryDelayMs(timeframe = '15') {
     return intervalMs + BOUNDARY_SETTLE_BUFFER_MS;
   }
 
-  const nextBoundary = now + (intervalMs - remainder);
+  const nextBoundary =
+    now + (intervalMs - remainder);
 
   return Math.max(
     250,
@@ -1102,7 +1149,8 @@ async function performDailyCleanup() {
   if (cleanupRunning) return;
 
   const interval = Number(
-    config.DAILY_CLEANUP_INTERVAL_MS || 24 * 60 * 60 * 1000
+    config.DAILY_CLEANUP_INTERVAL_MS ||
+      24 * 60 * 60 * 1000
   );
 
   if (Date.now() - lastCleanupAt < interval) return;
@@ -1127,46 +1175,44 @@ async function performDailyCleanup() {
 async function syncOpenTradesFromMarket() {
   const trades = await listOpenTrades();
 
-  await mapWithConcurrency(
-    trades,
-    EVAL_CONCURRENCY,
-    async (trade) => {
-      try {
-        const [marketData, dailyCandles] = await Promise.all([
-          getMarketDataCached(trade.symbol),
-          getCandles(trade.symbol, 'D')
-        ]);
+  for (const trade of trades) {
+    try {
+      const marketData =
+        await getMarketDataCached(trade.symbol);
 
-        const currentPrice = Number(marketData.lastPrice || 0);
+      const dailyCandles =
+        await getCandles(trade.symbol, 'D');
 
-        if (currentPrice > 0) {
-          await updateTradeFromMarket(
-            trade.symbol,
-            currentPrice,
-            dailyCandles
-          );
-        }
-      } catch (error) {
-        console.error(
-          `Open-trade sync failed for ${trade.symbol}:`,
-          error.message
+      const currentPrice =
+        Number(marketData.lastPrice || 0);
+
+      if (currentPrice > 0) {
+        await updateTradeFromMarket(
+          trade.symbol,
+          currentPrice,
+          dailyCandles
         );
       }
+    } catch (error) {
+      console.error(
+        `Open-trade sync failed for ${trade.symbol}:`,
+        error.message
+      );
     }
-  );
+  }
 }
 
 async function replayBufferedKlines() {
   const buffered = [...bufferedKlines.values()];
   bufferedKlines.clear();
 
-  await mapWithConcurrency(
-    buffered,
-    UPSERT_CONCURRENCY,
-    async (item) => {
-      await saveKline(item.symbol, item.timeframe, item.candle);
-    }
-  );
+  for (const item of buffered) {
+    await saveKline(
+      item.symbol,
+      item.timeframe,
+      item.candle
+    );
+  }
 }
 
 async function waitForWebSocketSnapshots(timeoutMs) {
@@ -1202,7 +1248,9 @@ async function bootstrapStrategy() {
   }
 
   await replayBufferedKlines();
-  await waitForWebSocketSnapshots(config.WS_INITIAL_SCAN_TIMEOUT);
+  await waitForWebSocketSnapshots(
+    config.WS_INITIAL_SCAN_TIMEOUT
+  );
 
   await performDailyCleanup();
   await runInitialScan(symbolList);
@@ -1211,7 +1259,8 @@ async function bootstrapStrategy() {
   await drainDeferredSymbols();
 
   const cleanupInterval = Number(
-    config.DAILY_CLEANUP_INTERVAL_MS || 24 * 60 * 60 * 1000
+    config.DAILY_CLEANUP_INTERVAL_MS ||
+      24 * 60 * 60 * 1000
   );
 
   if (cleanupInterval > 0) {
