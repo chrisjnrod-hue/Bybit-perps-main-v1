@@ -3,7 +3,7 @@ const config = require('./config');
 
 const poolMax = Math.max(
   1,
-  Math.min(20, Number(config.DB_POOL_MAX || 5))
+  Math.min(30, Number(config.DB_POOL_MAX || 15))
 );
 
 const pool = new Pool({
@@ -15,7 +15,7 @@ const pool = new Pool({
   ),
   connectionTimeoutMillis: Math.max(
     2000,
-    Number(config.DB_CONNECTION_TIMEOUT_MS || 10000)
+    Number(config.DB_CONNECTION_TIMEOUT_MS || 15000)
   ),
   ssl:
     config.DB_SSL === true ||
@@ -105,8 +105,51 @@ async function saveKline(symbol, timeframe, candle) {
 }
 
 async function saveKlines(symbol, timeframe, candles = []) {
+  if (!symbol || !timeframe || !Array.isArray(candles) || candles.length === 0) {
+    return;
+  }
+
+  const validRows = [];
   for (const candle of candles) {
-    await saveKline(symbol, timeframe, candle);
+    const openTime = Number(candle?.open_time || 0);
+    if (!Number.isFinite(openTime) || openTime <= 0) continue;
+    validRows.push([
+      symbol,
+      timeframe,
+      openTime,
+      Number(candle.open || 0),
+      Number(candle.high || 0),
+      Number(candle.low || 0),
+      Number(candle.close || 0),
+      Number(candle.volume || 0)
+    ]);
+  }
+
+  if (validRows.length === 0) return;
+
+  const chunkSize = 100;
+  for (let i = 0; i < validRows.length; i += chunkSize) {
+    const chunk = validRows.slice(i, i + chunkSize);
+    const params = [];
+    const placeholders = chunk.map((row, rowIdx) => {
+      const baseIdx = rowIdx * 8;
+      params.push(...row);
+      return `($${baseIdx + 1}, $${baseIdx + 2}, $${baseIdx + 3}, $${baseIdx + 4}, $${baseIdx + 5}, $${baseIdx + 6}, $${baseIdx + 7}, $${baseIdx + 8})`;
+    });
+
+    await pool.query(
+      `
+      INSERT INTO klines (symbol, timeframe, open_time, open, high, low, close, volume)
+      VALUES ${placeholders.join(', ')}
+      ON CONFLICT (symbol, timeframe, open_time) DO UPDATE SET
+        open = EXCLUDED.open,
+        high = EXCLUDED.high,
+        low = EXCLUDED.low,
+        close = EXCLUDED.close,
+        volume = EXCLUDED.volume
+      `,
+      params
+    );
   }
 }
 
