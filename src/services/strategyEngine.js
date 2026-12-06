@@ -64,6 +64,7 @@ const TRADE_RANKING_WINDOW_MS = 1000;
 const BOUNDARY_SETTLE_BUFFER_MS = 1500;
 const DEFAULT_SCAN_CONCURRENCY = 12;
 const DEFAULT_DISPATCH_CONCURRENCY = 6;
+const DEFAULT_TRADE_CONCURRENCY = 4;
 
 let bootstrapped = false;
 let startupReady = false;
@@ -71,6 +72,7 @@ let seedingHistory = false;
 let batchScanRunning = false;
 let boundaryScanRunning = false;
 let cleanupRunning = false;
+let tradeSyncRunning = false;
 let lastCleanupAt = 0;
 let tradeQueueTimer = null;
 
@@ -367,63 +369,83 @@ function queueTradeCandidate(signal, marketData) {
 }
 
 async function flushTradeCandidateQueue() {
-  const candidates = rankTradeCandidates([...tradeCandidates.values()]);
+  const ranked = rankTradeCandidates([...tradeCandidates.values()]);
   tradeCandidates.clear();
 
-  for (const candidate of candidates) {
-    const { signal, market } = candidate;
-    const key = persistentNotificationKey(RECOMMENDATION_PREFIX, signal);
+  if (ranked.length === 0) return;
 
-    try {
-      if (await notificationWasSent(key)) {
-        continue;
-      }
+  const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
+  const currentOpenTrades = await countOpenTrades();
+  const availableSlots = Math.max(0, maxOpenTrades - currentOpenTrades);
 
-      if ((await countOpenTrades()) >= Number(config.MAX_OPEN_TRADES || 3)) {
-        break;
-      }
+  if (availableSlots <= 0) return;
 
-      const eligibility = shouldOpenTrade(signal, market);
-      if (!eligibility.open) continue;
+  const keyed = ranked.map((candidate) => ({
+    ...candidate,
+    key: persistentNotificationKey(RECOMMENDATION_PREFIX, candidate.signal)
+  }));
 
-      const plan = buildTradePlan(signal, market);
-      const savedTrade = await ensureTradeFromSignal(signal, plan);
-      if (!savedTrade) continue;
+  const sentFlags = await Promise.all(
+    keyed.map((item) => notificationWasSent(item.key))
+  );
 
-      const result = await sendTelegramBlock(
-        formatRecommendationTelegram({
-          symbol: signal.symbol,
-          action: 'open',
-          tvScore: signal.tvScore,
-          tvScoreAvailable: signal.tvScoreAvailable,
-          tvScorePercent: signal.tvScorePercent,
-          tvScoreLabel: signal.tvScoreLabel,
-          customScore: signal.customScore,
-          customScoreLabel: signal.customScoreLabel,
-          mtfStatus: signal.mtfStatus,
-          mtfValues: signal.mtfValues,
-          liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
-          reason: signal.reason,
-          plan
-        }),
-        key
-      );
+  const eligibleBatch = keyed
+    .filter((item, idx) => {
+      if (sentFlags[idx]) return false;
+      return shouldOpenTrade(item.signal, item.market).open;
+    })
+    .slice(0, availableSlots);
 
-      if (result) {
-        await markNotificationSent(
-          key,
-          signal.symbol,
-          signal.dailyCandleTime,
-          signal.reason
+  if (eligibleBatch.length === 0) return;
+
+  const tradeConcurrency = Number(
+    config.TRADE_CONCURRENCY || DEFAULT_TRADE_CONCURRENCY
+  );
+
+  await mapWithConcurrency(
+    eligibleBatch,
+    tradeConcurrency,
+    async ({ signal, market, key }) => {
+      try {
+        const plan = buildTradePlan(signal, market);
+        const savedTrade = await ensureTradeFromSignal(signal, plan);
+        if (!savedTrade) return;
+
+        const result = await sendTelegramBlock(
+          formatRecommendationTelegram({
+            symbol: signal.symbol,
+            action: 'open',
+            tvScore: signal.tvScore,
+            tvScoreAvailable: signal.tvScoreAvailable,
+            tvScorePercent: signal.tvScorePercent,
+            tvScoreLabel: signal.tvScoreLabel,
+            customScore: signal.customScore,
+            customScoreLabel: signal.customScoreLabel,
+            mtfStatus: signal.mtfStatus,
+            mtfValues: signal.mtfValues,
+            liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
+            reason: signal.reason,
+            plan
+          }),
+          key
+        );
+
+        if (result) {
+          await markNotificationSent(
+            key,
+            signal.symbol,
+            signal.dailyCandleTime,
+            signal.reason
+          );
+        }
+      } catch (error) {
+        console.error(
+          `Trade candidate processing failed for ${signal.symbol}:`,
+          error.message
         );
       }
-    } catch (error) {
-      console.error(
-        `Trade candidate processing failed for ${signal.symbol}:`,
-        error.message
-      );
     }
-  }
+  );
 }
 
 async function evaluateSymbol(
@@ -610,8 +632,12 @@ async function handleKline(msg) {
     await saveKline(details.symbol, details.timeframe, candle);
     scheduleSymbolEvaluation(details.symbol);
 
-    if (details.timeframe === 'D') {
-      await syncOpenTradesFromMarket();
+    const syncIntraday =
+      config.SYNC_TRADES_ON_INTRADAY_KLINE === true ||
+      String(config.SYNC_TRADES_ON_INTRADAY_KLINE || '').toLowerCase() === 'true';
+
+    if (details.timeframe === 'D' || syncIntraday) {
+      void syncOpenTradesFromMarket();
     }
   } catch (error) {
     console.error(
@@ -660,6 +686,7 @@ function handleMarketUpdate(symbol) {
 
 async function discoverSymbols() {
   const instruments = await fetchAllSymbols();
+  const normalized = [];
 
   for (const instrument of instruments) {
     const symbol = String(instrument?.symbol || '')
@@ -668,19 +695,25 @@ async function discoverSymbols() {
 
     if (!symbol) continue;
 
-    await upsertSymbol(
-      symbol,
-      instrument.base || symbol.replace(/USDT(\.P)?$/i, ''),
-      instrument.quote || 'USDT',
-      'active'
-    );
-
     symbols.add(symbol);
+    normalized.push({
+      symbol,
+      base: instrument.base || symbol.replace(/USDT(\.P)?$/i, ''),
+      quote: instrument.quote || 'USDT'
+    });
   }
 
   if (symbols.size === 0) {
     throw new Error('No eligible symbols returned by fetchAllSymbols().');
   }
+
+  const concurrency = Number(
+    config.SCAN_CONCURRENCY || DEFAULT_SCAN_CONCURRENCY
+  );
+
+  await mapWithConcurrency(normalized, concurrency, async (item) => {
+    await upsertSymbol(item.symbol, item.base, item.quote, 'active');
+  });
 
   console.log(
     `[strategyEngine] Loaded ${symbols.size} eligible symbols for scanning.`
@@ -717,6 +750,15 @@ function rootSummaryKey(root) {
   return persistentNotificationKey(ROOT_SUMMARY_PREFIX, root);
 }
 
+async function sendSummaryChunksParallel(chunks, batchKey) {
+  const results = await Promise.all(
+    chunks.map((chunk, index) =>
+      sendTelegramBlock(chunk, `${batchKey}:chunk:${index}`)
+    )
+  );
+  return results.every(Boolean);
+}
+
 async function sendRootSummary(roots, scanType) {
   const summaryRoots = (roots || []).map((root) => ({
     ...root,
@@ -728,15 +770,7 @@ async function sendRootSummary(roots, scanType) {
 
     const chunks = formatSummaryTelegramChunks(summaryRoots);
     const batchKey = `${scanType}:${Date.now()}`;
-    let allChunksSent = true;
-
-    for (let index = 0; index < chunks.length; index++) {
-      const result = await sendTelegramBlock(
-        chunks[index],
-        `${batchKey}:chunk:${index}`
-      );
-      if (!result) allChunksSent = false;
-    }
+    const allChunksSent = await sendSummaryChunksParallel(chunks, batchKey);
 
     if (!allChunksSent) return [];
 
@@ -774,15 +808,7 @@ async function sendRootSummary(roots, scanType) {
   const batchKey = `${scanType}:${unseenRoots
     .map((root) => root.summaryKey)
     .join('|')}`;
-  let allChunksSent = true;
-
-  for (let index = 0; index < chunks.length; index++) {
-    const result = await sendTelegramBlock(
-      chunks[index],
-      `${batchKey}:chunk:${index}`
-    );
-    if (!result) allChunksSent = false;
-  }
+  const allChunksSent = await sendSummaryChunksParallel(chunks, batchKey);
 
   if (!allChunksSent) return [];
 
@@ -1068,45 +1094,54 @@ async function performDailyCleanup() {
 }
 
 async function syncOpenTradesFromMarket() {
-  const trades = await listOpenTrades();
+  if (tradeSyncRunning) return;
+  tradeSyncRunning = true;
 
-  await mapWithConcurrency(
-    trades,
-    Number(config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY),
-    async (trade) => {
-      try {
-        const [marketData, dailyCandles] = await Promise.all([
-          getMarketDataCached(trade.symbol),
-          getCandles(trade.symbol, 'D')
-        ]);
+  try {
+    const trades = await listOpenTrades();
 
-        const currentPrice = Number(marketData.lastPrice || 0);
+    await mapWithConcurrency(
+      trades,
+      Number(config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY),
+      async (trade) => {
+        try {
+          const [marketData, dailyCandles] = await Promise.all([
+            getMarketDataCached(trade.symbol),
+            getCandles(trade.symbol, 'D')
+          ]);
 
-        if (currentPrice > 0) {
-          await updateTradeFromMarket(
-            trade.symbol,
-            currentPrice,
-            dailyCandles
+          const currentPrice = Number(marketData.lastPrice || 0);
+
+          if (currentPrice > 0) {
+            await updateTradeFromMarket(
+              trade.symbol,
+              currentPrice,
+              dailyCandles
+            );
+          }
+        } catch (error) {
+          console.error(
+            `Open-trade sync failed for ${trade.symbol}:`,
+            error.message
           );
         }
-      } catch (error) {
-        console.error(
-          `Open-trade sync failed for ${trade.symbol}:`,
-          error.message
-        );
       }
-    }
-  );
+    );
+  } finally {
+    tradeSyncRunning = false;
+  }
 }
 
 async function replayBufferedKlines() {
   const buffered = [...bufferedKlines.values()];
   bufferedKlines.clear();
 
-  await Promise.all(
-    buffered.map((item) =>
-      saveKline(item.symbol, item.timeframe, item.candle)
-    )
+  await mapWithConcurrency(
+    buffered,
+    Number(config.SCAN_CONCURRENCY || DEFAULT_SCAN_CONCURRENCY),
+    async (item) => {
+      await saveKline(item.symbol, item.timeframe, item.candle);
+    }
   );
 }
 
