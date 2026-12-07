@@ -151,6 +151,28 @@ function persistentNotificationKey(type, signal) {
   return `${type}:${dailySignalKey(signal)}`;
 }
 
+function normalizeRootTriggerTag(root) {
+  const payload = root?.root && typeof root.root === 'object' ? root.root : root;
+  const hasFlip = payload?.positiveFlip === true;
+  const hasMa = payload?.openAndPriceAboveMa7 === true;
+
+  if (hasFlip || hasMa) {
+    return `flip=${hasFlip ? 1 : 0}:ma=${hasMa ? 1 : 0}`;
+  }
+
+  const normalizedReason = String(payload?.reason || root?.reason || 'root')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_');
+
+  return `reason=${normalizedReason || 'root'}`;
+}
+
+function rootSummaryKey(root) {
+  const triggerTag = normalizeRootTriggerTag(root);
+  return `${persistentNotificationKey(ROOT_SUMMARY_PREFIX, root)}:${triggerTag}`;
+}
+
 async function sendTelegramBlock(text, dedupeKey) {
   if (!text) return null;
 
@@ -744,10 +766,6 @@ async function seedHistoricalCandles(symbolList) {
       })
     );
   });
-}
-
-function rootSummaryKey(root) {
-  return persistentNotificationKey(ROOT_SUMMARY_PREFIX, root);
 }
 
 async function sendSummaryChunksParallel(chunks, batchKey) {
