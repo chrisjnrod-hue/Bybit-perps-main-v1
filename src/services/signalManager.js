@@ -12,9 +12,9 @@ const {
 } = require('./liquidityGuard');
 
 const DEBUG_SYMBOLS = new Set([
-  'TRUSTUSDT',
-  'INITUSDT',
-  'RIVERUSDT'
+  'TAIKOUSDT',
+  'SAPIENUSDT',
+  'HEMIUSDT'
 ]);
 
 const lastMtfSnapshots = new Map();
