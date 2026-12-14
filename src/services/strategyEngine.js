@@ -67,9 +67,9 @@ const DEFAULT_DISPATCH_CONCURRENCY = 6;
 const DEFAULT_TRADE_CONCURRENCY = 4;
 
 const ROOT_DEBUG_SYMBOLS = new Set([
-  'INITUSDT',
-  'TRUTHUSDT',
-  'RIVERUSDT'
+  'TAIKOUSDT',
+  'SAPIENUSDT',
+  'HEMIUSDT'
 ]);
 
 let bootstrapped = false;
