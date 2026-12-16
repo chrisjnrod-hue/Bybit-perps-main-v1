@@ -642,20 +642,15 @@ async function evaluateSignal(
 
   const mtf = evaluateMtfAlignment(
     {
-      '5': sortCandlesAsc(
-        candlesByTf['5'] || []
-      ),
-      '15': sortCandlesAsc(
-        candlesByTf['15'] || []
-      ),
-      '60': sortCandlesAsc(
-        candlesByTf['60'] || []
-      ),
-      '240': sortCandlesAsc(
-        candlesByTf['240'] || []
-      )
+      '5': sortCandlesAsc(candlesByTf['5'] || []),
+      '15': sortCandlesAsc(candlesByTf['15'] || []),
+      '60': sortCandlesAsc(candlesByTf['60'] || []),
+      '240': sortCandlesAsc(candlesByTf['240'] || [])
     },
-    previousSnapshot
+    previousSnapshot,
+    {
+      tfArrivalSeq: options.tfArrivalSeq || {}
+    }
   );
 
   lastMtfSnapshots.set(symbol, {
@@ -663,72 +658,33 @@ async function evaluateSignal(
     aligned: mtf.aligned,
     values: { ...mtf.values },
     candleTimes: { ...mtf.candleTimes },
-    activeOpenPrices: {
-      ...mtf.activeOpenPrices
-    },
-    emittedFlipKeys: [
-      ...(mtf.emittedFlipKeys || [])
-    ]
+    emittedFlipKeys: [...(mtf.emittedFlipKeys || [])]
   });
 
-  const [
-    liquidity,
-    tvRating,
-    previousState
-  ] = await Promise.all([
-    evaluateLiquiditySafe(
-      symbol,
-      currentPrice,
-      ticker
-    ),
-    getTvRatingSafe(
-      symbol,
-      dailyCandleTime
-    ),
+  const [liquidity, tvRating, previousState] = await Promise.all([
+    evaluateLiquiditySafe(symbol, currentPrice, ticker),
+    getTvRatingSafe(symbol, dailyCandleTime),
     getMtfState(symbol, 'D')
   ]);
 
-  const customRating =
-    calculateCustomRating({
-      macdFlip: positiveFlip,
-      openAboveMa7:
-        openAndPriceAboveMa7,
-      mtfStatus: mtf.status,
-      liquidityValid:
-        liquidity.valid,
-      marketTrend:
-        mtf.aligned
-          ? 'strong'
-          : 'mixed',
-      priceBelow14Ma: false
-    });
+  const customRating = calculateCustomRating({
+    macdFlip: positiveFlip,
+    openAboveMa7: openAndPriceAboveMa7,
+    mtfStatus: mtf.status,
+    liquidityValid: liquidity.valid,
+    marketTrend: mtf.aligned ? 'strong' : 'mixed',
+    priceBelow14Ma: false
+  });
 
-  const numericTvScore =
-    Number(tvRating?.score);
-
-  const numericTvPercent =
-    Number(tvRating?.percent);
-
+  const numericTvScore = Number(tvRating?.score);
+  const numericTvPercent = Number(tvRating?.percent);
   const tvAvailable =
-    tvRating?.available === true &&
-    Number.isFinite(numericTvScore);
+    tvRating?.available === true && Number.isFinite(numericTvScore);
 
-  const decision =
-    mtf.aligned && liquidity.valid
-      ? 'accept'
-      : 'monitor';
+  const decision = mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
 
-  const latestFlippedTf =
-    mtf.latestFlippedBullishTimeframe ||
-    null;
-
-  const latestFlipTime =
-    mtf.latestFlipCandleTime ||
-    null;
-
-  const latestFlipOpenPrice =
-    mtf.latestFlipOpenPrice ||
-    null;
+  const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
+  const latestFlipTime = mtf.latestFlipCandleTime || null;
 
   const signal = {
     symbol,
@@ -737,81 +693,44 @@ async function evaluateSignal(
     decision,
     reason,
 
-    dailyHistogram:
-      currentDailyHistogram,
+    dailyHistogram: currentDailyHistogram,
     dailyHistogramDirection,
     macdFlip: positiveFlip,
-    openAboveMa7:
-      openAndPriceAboveMa7,
+    openAboveMa7: openAndPriceAboveMa7,
     priceAboveMa7:
-      ma7 !== null &&
-      Number.isFinite(ma7)
-        ? currentPrice > ma7
-        : false,
+      ma7 !== null && Number.isFinite(ma7) ? currentPrice > ma7 : false,
 
-    customScore:
-      customRating.score,
-    customScoreLabel:
-      customRating.label,
+    customScore: customRating.score,
+    customScoreLabel: customRating.label,
 
-    tvScore:
-      tvAvailable
-        ? numericTvScore
-        : null,
+    tvScore: tvAvailable ? numericTvScore : null,
     tvScorePercent:
-      tvAvailable &&
-      Number.isFinite(numericTvPercent)
+      tvAvailable && Number.isFinite(numericTvPercent)
         ? numericTvPercent
         : null,
-    tvScoreLabel:
-      tvAvailable
-        ? tvRating.label || 'unrated'
-        : 'N/A',
-    tvScoreAvailable:
-      tvAvailable,
+    tvScoreLabel: tvAvailable ? tvRating.label || 'unrated' : 'N/A',
+    tvScoreAvailable: tvAvailable,
 
-    mtfStatus:
-      mtf.status,
-    mtfValues:
-      mtf.values,
-    mtfPreviousValues:
-      mtf.previousValues,
-    mtfHistogramValues:
-      mtf.histogramValues,
-    mtfPreviousHistogramValues:
-      mtf.previousHistogramValues,
-    mtfAligned:
-      mtf.aligned,
-    mtfAlignmentFlip:
-      mtf.alignmentFlip,
-    mtfFlippedBullish:
-      mtf.flippedBullish,
-    mtfCompletingFlips:
-      mtf.completingFlips,
-    mtfFlipCandleTimes:
-      mtf.flipCandleTimes,
-    mtfFlipOpenPrices:
-      mtf.flipOpenPrices,
-    latestFlippedBullishTimeframe:
-      latestFlippedTf,
-    mtfLatestFlippedBullish:
-      latestFlippedTf,
-    mtfLatestFlipCandleTime:
-      latestFlipTime,
-    mtfLatestFlipOpenPrice:
-      latestFlipOpenPrice,
+    mtfStatus: mtf.status,
+    mtfValues: mtf.values,
+    mtfPreviousValues: mtf.previousValues,
+    mtfHistogramValues: mtf.histogramValues,
+    mtfPreviousHistogramValues: mtf.previousHistogramValues,
+    mtfAligned: mtf.aligned,
+    mtfAlignmentFlip: mtf.alignmentFlip,
+    mtfFlippedBullish: mtf.flippedBullish,
+    mtfCompletingFlips: mtf.completingFlips,
+    mtfFlipCandleTimes: mtf.flipCandleTimes,
+    latestFlippedBullishTimeframe: latestFlippedTf,
+    mtfLatestFlippedBullish: latestFlippedTf,
+    mtfLatestFlipCandleTime: latestFlipTime,
 
-    status:
-      decision === 'accept'
-        ? 'new'
-        : 'monitor',
-    price:
-      currentPrice,
+    status: decision === 'accept' ? 'new' : 'monitor',
+    price: currentPrice,
     liquidity,
 
     mtfTransition:
-      previousState?.state &&
-      previousState.state !== mtf.status
+      previousState?.state && previousState.state !== mtf.status
         ? `${previousState.state}->${mtf.status}`
         : 'stable'
   };
