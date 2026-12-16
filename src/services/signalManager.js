@@ -12,9 +12,10 @@ const {
 } = require('./liquidityGuard');
 
 const DEBUG_SYMBOLS = new Set([
-  'TAIKOUSDT',
-  'SAPIENUSDT',
-  'HEMIUSDT'
+  'TRUSTUSDT',
+  'TRUTHUSDT',
+  'INITUSDT',
+  'RIVERUSDT'
 ]);
 
 const lastMtfSnapshots = new Map();
@@ -83,11 +84,29 @@ function getCandleTimestamp(candle) {
 function sortCandlesAsc(candles = []) {
   if (!Array.isArray(candles)) return [];
 
-  return [...candles].sort(
+  const sorted = [...candles].sort(
     (a, b) =>
       getCandleTimestamp(a) -
       getCandleTimestamp(b)
   );
+
+  const deduped = [];
+  const indexByTs = new Map();
+
+  for (const candle of sorted) {
+    const ts = getCandleTimestamp(candle);
+
+    if (ts > 0 && indexByTs.has(ts)) {
+      deduped[indexByTs.get(ts)] = candle;
+    } else {
+      if (ts > 0) {
+        indexByTs.set(ts, deduped.length);
+      }
+      deduped.push(candle);
+    }
+  }
+
+  return deduped;
 }
 
 function getCurrentPrice(ticker, latestDailyCandle) {
@@ -106,15 +125,41 @@ function getCurrentPrice(ticker, latestDailyCandle) {
   );
 }
 
-function detectStrictBullishDailyFlip(daily = []) {
+function withLiveCloseOnLatestCandle(orderedDaily = [], ticker = {}) {
+  if (!Array.isArray(orderedDaily) || orderedDaily.length === 0) {
+    return [];
+  }
+
+  const latest = orderedDaily[orderedDaily.length - 1];
+  const livePrice = getCurrentPrice(ticker, latest);
+
+  if (!(livePrice > 0)) {
+    return orderedDaily;
+  }
+
+  const next = [...orderedDaily];
+  next[next.length - 1] = {
+    ...latest,
+    close: livePrice
+  };
+
+  return next;
+}
+
+function detectStrictBullishDailyFlip(daily = [], ticker = {}) {
   const orderedDaily = sortCandlesAsc(daily);
 
   if (orderedDaily.length < 27) {
     return false;
   }
 
-  const { histogram } = macdSeries(orderedDaily, {
-    useOpenForLastCandle: true
+  const seriesInput = withLiveCloseOnLatestCandle(
+    orderedDaily,
+    ticker
+  );
+
+  const { histogram } = macdSeries(seriesInput, {
+    useOpenForLastCandle: false
   });
 
   if (histogram.length < 2) {
@@ -180,7 +225,7 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
     currentPrice > ma7;
 
   const positiveFlip =
-    detectStrictBullishDailyFlip(orderedDaily);
+    detectStrictBullishDailyFlip(orderedDaily, ticker);
 
   if (debugSymbol) {
     const criteriaReasons = [];
@@ -226,8 +271,13 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
         `MACD flip criterion failed: received ${orderedDaily.length} ` +
         'daily candles; need at least 27';
     } else {
-      const { histogram = [] } = macdSeries(orderedDaily, {
-        useOpenForLastCandle: true
+      const seriesInput = withLiveCloseOnLatestCandle(
+        orderedDaily,
+        ticker
+      );
+
+      const { histogram = [] } = macdSeries(seriesInput, {
+        useOpenForLastCandle: false
       });
 
       if (histogram.length >= 2) {
@@ -298,7 +348,7 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
   }
 
   let reason =
-    '1D open-candle histogram flipped positive after prior closed candle was negative';
+    '1D histogram flipped positive after prior closed candle was negative';
 
   if (openAndPriceAboveMa7 && positiveFlip) {
     reason =
@@ -561,9 +611,17 @@ async function evaluateSignal(
     reason
   } = rootCriteria;
 
+  const liveDailySeries = withLiveCloseOnLatestCandle(
+    daily,
+    {
+      ...ticker,
+      symbol
+    }
+  );
+
   const currentDailyHistogram =
-    macdHistogram(daily, {
-      useOpenForLastCandle: true
+    macdHistogram(liveDailySeries, {
+      useOpenForLastCandle: false
     });
 
   const dailyHistogramDirection =
