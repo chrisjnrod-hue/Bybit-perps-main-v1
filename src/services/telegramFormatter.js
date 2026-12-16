@@ -135,10 +135,13 @@ function formatOpenPrice(raw) {
 
 function formatMtfAlignmentAlert(signal) {
   const tfString = formatMtfValues(signal.mtfValues || {});
-  const latestFlipTf =
+  const rawFlipTf =
     signal?.latestFlippedBullishTimeframe ||
     signal?.mtfLatestFlippedBullish ||
-    'none';
+    null;
+  const latestFlipTf = rawFlipTf
+    ? formatTimeframe(rawFlipTf)
+    : 'none';
 
   return [
     `MTF Alignment Alert: ${signal.symbol}`,
@@ -148,9 +151,6 @@ function formatMtfAlignmentAlert(signal) {
     `Latest bullish TF flip: ${latestFlipTf}`,
     `Flip candle open time: ${formatIsoTime(
       signal.mtfLatestFlipCandleTime
-    )}`,
-    `Flip candle open price: ${formatOpenPrice(
-      signal.mtfLatestFlipOpenPrice
     )}`,
     `TradingView technical rating: ${formatTvRating(signal)}`,
     `Custom score: ${signal.customScore ?? 'N/A'} (${signal.customScoreLabel || 'unrated'})`,
