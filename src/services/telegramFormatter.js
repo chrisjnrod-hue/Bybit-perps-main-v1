@@ -58,9 +58,7 @@ function formatSummaryTelegramChunks(signals, maxLength = 3500) {
     )
   ].sort();
 
-  const header =
-    `Valid 1D signals: ${symbols.length}\nA-Z list:`;
-
+  const header = `Valid 1D signals: ${symbols.length}\nA-Z list:`;
   const chunks = [];
   let lines = [];
   let currentLength = header.length;
@@ -68,10 +66,7 @@ function formatSummaryTelegramChunks(signals, maxLength = 3500) {
   for (const symbol of symbols) {
     const line = `${symbol}: 1`;
 
-    if (
-      lines.length &&
-      currentLength + line.length + 1 > maxLength
-    ) {
+    if (lines.length && currentLength + line.length + 1 > maxLength) {
       chunks.push(`${header}\n${lines.join('\n')}`);
       lines = [];
       currentLength = header.length;
@@ -97,9 +92,7 @@ function formatTvRating(signal) {
   }
 
   const raw = Number(signal.tvScore).toFixed(2);
-  const percent = Number.isFinite(
-    Number(signal.tvScorePercent)
-  )
+  const percent = Number.isFinite(Number(signal.tvScorePercent))
     ? `, ${Number(signal.tvScorePercent).toFixed(1)}%`
     : '';
 
@@ -113,24 +106,10 @@ function formatIsoTime(raw) {
     return 'N/A';
   }
 
-  const milliseconds =
-    number < 1e12
-      ? number * 1000
-      : number;
-
+  const milliseconds = number < 1e12 ? number * 1000 : number;
   const date = new Date(milliseconds);
 
-  return Number.isNaN(date.getTime())
-    ? 'N/A'
-    : date.toISOString();
-}
-
-function formatOpenPrice(raw) {
-  const number = Number(raw);
-
-  return Number.isFinite(number) && number > 0
-    ? String(number)
-    : 'N/A';
+  return Number.isNaN(date.getTime()) ? 'N/A' : date.toISOString();
 }
 
 function formatMtfAlignmentAlert(signal) {
@@ -139,9 +118,7 @@ function formatMtfAlignmentAlert(signal) {
     signal?.latestFlippedBullishTimeframe ||
     signal?.mtfLatestFlippedBullish ||
     null;
-  const latestFlipTf = rawFlipTf
-    ? formatTimeframe(rawFlipTf)
-    : 'none';
+  const latestFlipTf = rawFlipTf ? formatTimeframe(rawFlipTf) : 'none';
 
   return [
     `MTF Alignment Alert: ${signal.symbol}`,
@@ -149,9 +126,7 @@ function formatMtfAlignmentAlert(signal) {
     `1D Trigger: ${signal.reason || 'n/a'}`,
     `Decision: ${signal.decision || 'monitor'}`,
     `Latest bullish TF flip: ${latestFlipTf}`,
-    `Flip candle open time: ${formatIsoTime(
-      signal.mtfLatestFlipCandleTime
-    )}`,
+    `Flip candle open time: ${formatIsoTime(signal.mtfLatestFlipCandleTime)}`,
     `TradingView technical rating: ${formatTvRating(signal)}`,
     `Custom score: ${signal.customScore ?? 'N/A'} (${signal.customScoreLabel || 'unrated'})`,
     `MTF status: ${signal.mtfStatus || 'neutral'} [${tfString}]`,
@@ -163,18 +138,13 @@ function formatMtfAlignmentAlert(signal) {
     `TP: ${signal.takeProfit || '3%'}`,
     `Action: ${
       signal.action ||
-      (
-        signal.decision === 'accept'
-          ? 'open'
-          : 'monitor'
-      )
+      (signal.decision === 'accept' ? 'open' : 'monitor')
     }`
   ].join('\n');
 }
 
 function formatRecommendationTelegram(item) {
-  const tfString =
-    formatMtfValues(item.mtfValues || {});
+  const tfString = formatMtfValues(item.mtfValues || {});
 
   const tvRating =
     item.tvScoreAvailable === true &&
