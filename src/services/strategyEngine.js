@@ -60,11 +60,12 @@ const RECOMMENDATION_PREFIX = 'recommendation';
 
 const MARKET_DATA_CACHE_TTL_MS = 1000;
 const EVALUATION_DEBOUNCE_MS = 200;
-const IMMEDIATE_EVALUATION_DEBOUNCE_MS = 25;
+const IMMEDIATE_EVALUATION_DEBOUNCE_MS = 500;
 const LIVE_ROOT_BATCH_WINDOW_MS = 1500;
 const TRADE_RANKING_WINDOW_MS = 1000;
 const BOUNDARY_SETTLE_BUFFER_MS = 1500;
-const DAILY_OPEN_SETTLE_BUFFER_MS = 2000;
+const DAILY_OPEN_SETTLE_BUFFER_MS = 1000;
+const MTF_REFRESH_COOLDOWN_MS = 15000;
 const DEFAULT_SCAN_CONCURRENCY = 12;
 const DEFAULT_DISPATCH_CONCURRENCY = 6;
 const DEFAULT_TRADE_CONCURRENCY = 4;
@@ -105,6 +106,7 @@ const evaluatingSymbols = new Set();
 const recheckAfterEvalSymbols = new Set();
 const lastKlineOpenTimeByKey = new Map();
 const lastKlineOpenSeqBySymbol = new Map();
+const mtfRefreshCooldownByKey = new Map();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -305,6 +307,72 @@ async function getMtfCandlesParallel(symbol) {
   );
 
   return Object.fromEntries(entries);
+}
+
+async function ensureFreshMtfCandles(symbol, mtfCandles) {
+  const nowMs = Date.now();
+  const refreshed = { ...mtfCandles };
+  const staleTimeframes = [];
+
+  for (const timeframe of MTF_TIMEFRAMES) {
+    const tfMs = BYBIT_TF_MS[timeframe];
+    if (!tfMs) {
+      continue;
+    }
+
+    const currentBucketOpen = Math.floor(nowMs / tfMs) * tfMs;
+    const candles = refreshed[timeframe];
+    const latestOpen =
+      Array.isArray(candles) && candles.length > 0
+        ? Number(candles[candles.length - 1]?.open_time || 0)
+        : 0;
+
+    const missingHistory = !Array.isArray(candles) || candles.length < 27;
+
+    if (missingHistory || latestOpen < currentBucketOpen) {
+      const cooldownKey = `${symbol}:${timeframe}`;
+      const nextAllowedAt = mtfRefreshCooldownByKey.get(cooldownKey) || 0;
+
+      if (nowMs >= nextAllowedAt) {
+        mtfRefreshCooldownByKey.set(
+          cooldownKey,
+          nowMs + MTF_REFRESH_COOLDOWN_MS
+        );
+        staleTimeframes.push({
+          timeframe,
+          limit: missingHistory ? 120 : 5
+        });
+      }
+    }
+  }
+
+  if (staleTimeframes.length === 0) {
+    return refreshed;
+  }
+
+  await Promise.all(
+    staleTimeframes.map(async ({ timeframe, limit }) => {
+      try {
+        const fresh = await fetchKlinesWithRetry(
+          symbol,
+          timeframe,
+          limit,
+          1
+        );
+
+        if (Array.isArray(fresh) && fresh.length > 0) {
+          await saveKlines(symbol, timeframe, fresh);
+          refreshed[timeframe] = await getCandles(symbol, timeframe);
+        }
+      } catch (error) {
+        console.warn(
+          `[strategyEngine] Stale MTF refresh failed for ${symbol} ${timeframe}: ${error.message}`
+        );
+      }
+    })
+  );
+
+  return refreshed;
 }
 
 async function getDailyRoot(
@@ -673,7 +741,7 @@ async function flushTradeCandidateQueue() {
 }
 
 function queueLiveRootSummary(root) {
-  if (!root?.symbol) {
+  if (!root?.symbol || isBoundaryScanEnabled()) {
     return;
   }
 
@@ -708,7 +776,8 @@ function queueLiveRootSummary(root) {
 }
 
 async function flushLiveRootSummaryQueue() {
-  if (batchScanRunning) {
+  if (batchScanRunning || isBoundaryScanEnabled()) {
+    pendingLiveRoots.clear();
     return;
   }
 
@@ -843,7 +912,10 @@ async function evaluateSymbol(
       return null;
     }
 
-    const mtfCandles = await getMtfCandlesParallel(symbol);
+    const mtfCandles = await ensureFreshMtfCandles(
+      symbol,
+      await getMtfCandlesParallel(symbol)
+    );
 
     let signal = null;
 
@@ -878,7 +950,12 @@ async function evaluateSymbol(
     await recordSignal(signal);
 
     if (sendAlerts) {
-      if (startupReady && !batchScanRunning && detectedRoot) {
+      if (
+        startupReady &&
+        !batchScanRunning &&
+        detectedRoot &&
+        !isBoundaryScanEnabled()
+      ) {
         queueLiveRootSummary(candidateRoot.root);
       }
 
@@ -1255,11 +1332,13 @@ async function sendRootSummary(roots, scanType) {
 
   if (unseenRoots.length === 0) {
     if (scanType === 'boundary') {
-      const hourlyBucket = new Date().toISOString().slice(0, 13);
+      const intervalBucket = Math.floor(
+        Date.now() / getBoundaryScanIntervalMs()
+      );
 
       await sendTelegramBlock(
         'No new signals at this time interval.',
-        `no-new-root:${scanType}:${hourlyBucket}`
+        `no-new-root:${scanType}:${intervalBucket}`
       );
     }
 
@@ -1554,6 +1633,7 @@ async function runBoundaryScan() {
   try {
     await runExclusiveBatchScan(async () => {
       marketDataCache.clear();
+      pendingLiveRoots.clear();
 
       const roots = await collectCurrentRoots([...symbols], {
         requireCurrentDayCandle: true
@@ -1603,58 +1683,44 @@ async function drainDeferredSymbols() {
   );
 }
 
-function resolveBoundaryScanTimeframe() {
+function getBoundaryScanIntervalMs() {
   const configuredMs = Number(
     config.BOUNDARY_SCAN_INTERVAL_MS || 15 * 60 * 1000
   );
 
-  const exact = Object.entries(BYBIT_TF_MS).find(
-    ([, ms]) => ms === configuredMs
-  );
-
-  if (exact) {
-    return exact[0];
-  }
-
-  const sorted = Object.entries(BYBIT_TF_MS).sort(
-    (a, b) => a[1] - b[1]
-  );
-
-  for (const [timeframe, ms] of sorted) {
-    if (configuredMs <= ms) {
-      return timeframe;
-    }
-  }
-
-  return '15';
+  return Number.isFinite(configuredMs) && configuredMs >= 60 * 1000
+    ? configuredMs
+    : 15 * 60 * 1000;
 }
 
-function nextWallClockBoundaryDelayMs(
-  timeframe = '15',
+function nextIntervalBoundaryDelayMs(
+  intervalMs,
   settleBufferMs = BOUNDARY_SETTLE_BUFFER_MS
 ) {
-  const intervalMs =
-    BYBIT_TF_MS[String(timeframe)] || BYBIT_TF_MS['15'];
+  const safeIntervalMs = Math.max(
+    60 * 1000,
+    Number(intervalMs) || 15 * 60 * 1000
+  );
 
   const now = Date.now();
-  const remainder = now % intervalMs;
+  const remainder = now % safeIntervalMs;
 
   if (remainder === 0) {
-    return intervalMs + settleBufferMs;
+    return safeIntervalMs + settleBufferMs;
   }
 
-  const nextBoundary = now + (intervalMs - remainder);
+  const nextBoundary = now + (safeIntervalMs - remainder);
 
   return Math.max(250, nextBoundary - now + settleBufferMs);
 }
 
 function scheduleNextBoundary() {
-  const timeframe = resolveBoundaryScanTimeframe();
+  const intervalMs = getBoundaryScanIntervalMs();
 
   const timer = setTimeout(async () => {
     await runBoundaryScan();
     scheduleNextBoundary();
-  }, nextWallClockBoundaryDelayMs(timeframe, BOUNDARY_SETTLE_BUFFER_MS));
+  }, nextIntervalBoundaryDelayMs(intervalMs, BOUNDARY_SETTLE_BUFFER_MS));
 
   timer.unref?.();
 }
@@ -1671,7 +1737,7 @@ function scheduleNextDailyOpenBoundary() {
   const timer = setTimeout(async () => {
     await runDailyOpenBoundaryScan();
     scheduleNextDailyOpenBoundary();
-  }, nextWallClockBoundaryDelayMs('D', settleBuffer));
+  }, nextIntervalBoundaryDelayMs(BYBIT_TF_MS.D, settleBuffer));
 
   timer.unref?.();
 }
