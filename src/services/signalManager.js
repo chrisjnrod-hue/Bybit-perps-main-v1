@@ -85,9 +85,7 @@ function sortCandlesAsc(candles = []) {
   if (!Array.isArray(candles)) return [];
 
   const sorted = [...candles].sort(
-    (a, b) =>
-      getCandleTimestamp(a) -
-      getCandleTimestamp(b)
+    (a, b) => getCandleTimestamp(a) - getCandleTimestamp(b)
   );
 
   const deduped = [];
@@ -110,18 +108,11 @@ function sortCandlesAsc(candles = []) {
 }
 
 function getCurrentPrice(ticker, latestDailyCandle) {
-  const tickerPrice = Number(
-    ticker?.lastPrice ||
-      ticker?.last ||
-      0
-  );
-
+  const tickerPrice = Number(ticker?.lastPrice || ticker?.last || 0);
   if (tickerPrice > 0) return tickerPrice;
 
   return Number(
-    latestDailyCandle?.close ||
-      latestDailyCandle?.open ||
-      0
+    latestDailyCandle?.close || latestDailyCandle?.open || 0
   );
 }
 
@@ -153,10 +144,7 @@ function detectStrictBullishDailyFlip(daily = [], ticker = {}) {
     return false;
   }
 
-  const seriesInput = withLiveCloseOnLatestCandle(
-    orderedDaily,
-    ticker
-  );
+  const seriesInput = withLiveCloseOnLatestCandle(orderedDaily, ticker);
 
   const { histogram } = macdSeries(seriesInput, {
     useOpenForLastCandle: false
@@ -207,14 +195,10 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
 
   const recentCloses = orderedDaily
     .slice(-8, -1)
-    .map((candle) =>
-      Number(candle.close || 0)
-    );
+    .map((candle) => Number(candle.close || 0));
 
   const ma7 =
-    recentCloses.length >= 7
-      ? sma(recentCloses, 7)
-      : null;
+    recentCloses.length >= 7 ? sma(recentCloses, 7) : null;
 
   const openAndPriceAboveMa7 =
     ma7 !== null &&
@@ -224,8 +208,10 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
     currentOpen > ma7 &&
     currentPrice > ma7;
 
-  const positiveFlip =
-    detectStrictBullishDailyFlip(orderedDaily, ticker);
+  const positiveFlip = detectStrictBullishDailyFlip(
+    orderedDaily,
+    ticker
+  );
 
   if (debugSymbol) {
     const criteriaReasons = [];
@@ -237,10 +223,7 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
       criteriaReasons.push(
         'MA7 criterion passed: daily open and current price are both above MA7'
       );
-    } else if (
-      ma7 === null ||
-      !Number.isFinite(ma7)
-    ) {
+    } else if (ma7 === null || !Number.isFinite(ma7)) {
       criteriaReasons.push(
         'MA7 criterion failed: MA7 could not be calculated'
       );
@@ -281,10 +264,8 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
       });
 
       if (histogram.length >= 2) {
-        previousHistogram =
-          histogram[histogram.length - 2];
-        currentHistogram =
-          histogram[histogram.length - 1];
+        previousHistogram = histogram[histogram.length - 2];
+        currentHistogram = histogram[histogram.length - 1];
       }
 
       if (positiveFlip) {
@@ -301,7 +282,7 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
           'MACD flip criterion failed: histogram values are not finite';
       } else {
         macdReason =
-          `MACD flip criterion failed: expected previous < 0 and current > 0; ` +
+          'MACD flip criterion failed: expected previous < 0 and current > 0; ' +
           `got previous=${previousHistogram}, current=${currentHistogram}`;
       }
     }
@@ -315,29 +296,19 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
         candlesReceived: orderedDaily.length,
         latestOpen: currentOpen,
         latestClose: Number(latest?.close || 0),
-        tickerLastPrice: Number(
-          ticker?.lastPrice ||
-            ticker?.last ||
-            0
-        ),
+        tickerLastPrice: Number(ticker?.lastPrice || ticker?.last || 0),
         evaluatedCurrentPrice: currentPrice,
         previousSevenDailyCloses: recentCloses,
         ma7,
         openAboveMa7:
-          ma7 !== null &&
-          Number.isFinite(ma7) &&
-          currentOpen > ma7,
+          ma7 !== null && Number.isFinite(ma7) && currentOpen > ma7,
         priceAboveMa7:
-          ma7 !== null &&
-          Number.isFinite(ma7) &&
-          currentPrice > ma7,
+          ma7 !== null && Number.isFinite(ma7) && currentPrice > ma7,
         openAndPriceAboveMa7,
         previousHistogram,
         currentHistogram,
         positiveFlip,
-        matched:
-          openAndPriceAboveMa7 ||
-          positiveFlip,
+        matched: openAndPriceAboveMa7 || positiveFlip,
         reason: criteriaReasons.join('; ')
       })}`
     );
@@ -354,15 +325,12 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
     reason =
       '1D open and current price above 7MA with positive hist flip';
   } else if (openAndPriceAboveMa7) {
-    reason =
-      '1D open and current price above 7MA';
+    reason = '1D open and current price above 7MA';
   }
 
   return {
     symbol: ticker.symbol || null,
-    dailyCandleTime:
-      getCandleTimestamp(latest) ||
-      null,
+    dailyCandleTime: getCandleTimestamp(latest) || null,
     currentOpen,
     currentPrice,
     ma7,
@@ -372,37 +340,22 @@ function evaluateDailyRootCriteria(daily = [], ticker = {}) {
   };
 }
 
-function detectDailyRootSignal(
-  daily = [],
-  ticker = {}
-) {
-  return evaluateDailyRootCriteria(
-    daily,
-    ticker
-  );
+function detectDailyRootSignal(daily = [], ticker = {}) {
+  return evaluateDailyRootCriteria(daily, ticker);
 }
 
-async function evaluateLiquiditySafe(
-  symbol,
-  currentPrice,
-  ticker
-) {
+async function evaluateLiquiditySafe(symbol, currentPrice, ticker) {
   let liquidity = {
     valid: false,
     reason: 'Live account equity unavailable'
   };
 
   try {
-    const { totalEquityUsd } =
-      await getCachedAccountEquity();
+    const { totalEquityUsd } = await getCachedAccountEquity();
 
-    if (
-      Number.isFinite(totalEquityUsd) &&
-      totalEquityUsd > 0
-    ) {
+    if (Number.isFinite(totalEquityUsd) && totalEquityUsd > 0) {
       const targetPositionUsd =
-        (totalEquityUsd *
-          liquidityConfig.riskPercentage) /
+        (totalEquityUsd * liquidityConfig.riskPercentage) /
         liquidityConfig.stopLossPercentage;
 
       liquidity = checkLiquidity(
@@ -410,18 +363,10 @@ async function evaluateLiquiditySafe(
           symbol,
           lastPrice: currentPrice,
           volume24hUsd: Number(
-            ticker?.volume24hUsd ||
-              ticker?.turnover24h ||
-              0
+            ticker?.volume24hUsd || ticker?.turnover24h || 0
           ),
-          spreadPct: Number(
-            ticker?.spreadPct ||
-              0
-          ),
-          topOfBookDepthUsd: Number(
-            ticker?.topOfBookDepthUsd ||
-              0
-          )
+          spreadPct: Number(ticker?.spreadPct || 0),
+          topOfBookDepthUsd: Number(ticker?.topOfBookDepthUsd || 0)
         },
         targetPositionUsd
       );
@@ -436,15 +381,10 @@ async function evaluateLiquiditySafe(
 }
 
 function normalizeTvRating(raw) {
-  const numericScore =
-    Number(raw?.score);
-
-  const numericPercent =
-    Number(raw?.percent);
-
+  const numericScore = Number(raw?.score);
+  const numericPercent = Number(raw?.percent);
   const available =
-    raw?.available === true &&
-    Number.isFinite(numericScore);
+    raw?.available === true && Number.isFinite(numericScore);
 
   if (!available) {
     return null;
@@ -453,41 +393,27 @@ function normalizeTvRating(raw) {
   return {
     available: true,
     score: numericScore,
-    percent:
-      Number.isFinite(numericPercent)
-        ? numericPercent
-        : null,
-    label:
-      raw.label ||
-      'unrated'
+    percent: Number.isFinite(numericPercent) ? numericPercent : null,
+    label: raw.label || 'unrated'
   };
 }
 
-async function getTvRatingSafe(
-  symbol,
-  dailyCandleTime = null
-) {
+async function getTvRatingSafe(symbol, dailyCandleTime = null) {
   const now = Date.now();
-  const cached =
-    tvRatingCacheBySymbol.get(symbol);
+  const cached = tvRatingCacheBySymbol.get(symbol);
 
   if (
     cached &&
     cached.rating &&
-    cached.dailyCandleTime ===
-      dailyCandleTime &&
-    now - cached.fetchedAt <
-      TV_RATING_CACHE_TTL_MS
+    cached.dailyCandleTime === dailyCandleTime &&
+    now - cached.fetchedAt < TV_RATING_CACHE_TTL_MS
   ) {
     return cached.rating;
   }
 
   try {
-    const raw =
-      await getTradingViewRating(symbol);
-
-    const valid =
-      normalizeTvRating(raw);
+    const raw = await getTradingViewRating(symbol);
+    const valid = normalizeTvRating(raw);
 
     if (valid) {
       tvRatingCacheBySymbol.set(symbol, {
@@ -534,68 +460,42 @@ async function evaluateSignal(
   options = {}
 ) {
   const daily = sortCandlesAsc(
-    Array.isArray(candlesByTf.D)
-      ? candlesByTf.D
-      : []
+    Array.isArray(candlesByTf.D) ? candlesByTf.D : []
   );
 
   if (daily.length < 8) {
     return null;
   }
 
-  const latestDailyCandle =
-    daily[daily.length - 1];
-
+  const latestDailyCandle = daily[daily.length - 1];
   const dailyCandleTime =
-    getCandleTimestamp(
-      latestDailyCandle
-    ) || null;
+    getCandleTimestamp(latestDailyCandle) || null;
 
-  const detectedRoot =
-    evaluateDailyRootCriteria(daily, {
-      ...ticker,
-      symbol
-    });
+  const detectedRoot = evaluateDailyRootCriteria(daily, {
+    ...ticker,
+    symbol
+  });
 
   const monitoringSameDailyRoot =
     options.monitorActiveRoot === true &&
-    Number(
-      options.activeRootDailyCandleTime ||
-        0
-    ) ===
+    Number(options.activeRootDailyCandleTime || 0) ===
       Number(dailyCandleTime || 0);
 
-  if (
-    !detectedRoot &&
-    !monitoringSameDailyRoot
-  ) {
+  if (!detectedRoot && !monitoringSameDailyRoot) {
     lastMtfSnapshots.delete(symbol);
     return null;
   }
 
   const recentCloses = daily
     .slice(-8, -1)
-    .map((candle) =>
-      Number(candle.close || 0)
-    );
+    .map((candle) => Number(candle.close || 0));
 
   const rootCriteria = detectedRoot || {
     symbol,
     dailyCandleTime,
-    currentOpen:
-      Number(
-        latestDailyCandle?.open ||
-          0
-      ),
-    currentPrice:
-      getCurrentPrice(
-        ticker,
-        latestDailyCandle
-      ),
-    ma7:
-      recentCloses.length >= 7
-        ? sma(recentCloses, 7)
-        : null,
+    currentOpen: Number(latestDailyCandle?.open || 0),
+    currentPrice: getCurrentPrice(ticker, latestDailyCandle),
+    ma7: recentCloses.length >= 7 ? sma(recentCloses, 7) : null,
     openAndPriceAboveMa7: false,
     positiveFlip: false,
     reason:
@@ -611,18 +511,14 @@ async function evaluateSignal(
     reason
   } = rootCriteria;
 
-  const liveDailySeries = withLiveCloseOnLatestCandle(
-    daily,
-    {
-      ...ticker,
-      symbol
-    }
-  );
+  const liveDailySeries = withLiveCloseOnLatestCandle(daily, {
+    ...ticker,
+    symbol
+  });
 
-  const currentDailyHistogram =
-    macdHistogram(liveDailySeries, {
-      useOpenForLastCandle: false
-    });
+  const currentDailyHistogram = macdHistogram(liveDailySeries, {
+    useOpenForLastCandle: false
+  });
 
   const dailyHistogramDirection =
     currentDailyHistogram > 0
@@ -631,12 +527,9 @@ async function evaluateSignal(
         ? 'negative'
         : 'neutral';
 
-  const cachedSnapshot =
-    lastMtfSnapshots.get(symbol) || null;
-
+  const cachedSnapshot = lastMtfSnapshots.get(symbol) || null;
   const previousSnapshot =
-    cachedSnapshot?.dailyCandleTime ===
-      dailyCandleTime
+    cachedSnapshot?.dailyCandleTime === dailyCandleTime
       ? cachedSnapshot
       : null;
 
@@ -682,7 +575,6 @@ async function evaluateSignal(
     tvRating?.available === true && Number.isFinite(numericTvScore);
 
   const decision = mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
-
   const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
   const latestFlipTime = mtf.latestFlipCandleTime || null;
 
@@ -735,11 +627,7 @@ async function evaluateSignal(
         : 'stable'
   };
 
-  await setMtfState(
-    symbol,
-    'D',
-    mtf.status
-  );
+  await setMtfState(symbol, 'D', mtf.status);
 
   return signal;
 }
