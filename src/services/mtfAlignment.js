@@ -85,7 +85,6 @@ function findMostRecentBullishFlip(candles, currentHistogram, previousHistogram)
     return null;
   }
 
-  // Current active candle flipped positive at open price
   if (
     previousHistogram !== null &&
     previousHistogram < 0 &&
@@ -95,7 +94,6 @@ function findMostRecentBullishFlip(candles, currentHistogram, previousHistogram)
     return getLastCandleTime(candles);
   }
 
-  // Otherwise scan closed candles backward for the most recent negative->positive flip
   const closedCandles = candles.slice(0, -1);
   const { histogram = [] } = macdSeries(closedCandles, {
     useOpenForLastCandle: false
@@ -104,6 +102,7 @@ function findMostRecentBullishFlip(candles, currentHistogram, previousHistogram)
   for (let i = histogram.length - 1; i >= 1; i -= 1) {
     const prev = histogram[i - 1];
     const curr = histogram[i];
+
     if (
       Number.isFinite(prev) &&
       Number.isFinite(curr) &&
@@ -159,13 +158,10 @@ function evaluateMtfAlignment(
     const candles = sortCandlesAsc(candlesByTf[timeframe]);
     sortedCandlesByTf[timeframe] = candles;
 
-    // Active candle: calculate MACD strictly at its open price.
     const currentHistogram = getHistogram(candles, {
       useOpenForLastCandle: true
     });
 
-    // Previous candle: exclude the active candle and calculate strictly
-    // from historical closed values.
     const previousHistogram =
       candles.length >= 27
         ? getHistogram(candles.slice(0, -1), {
@@ -185,8 +181,6 @@ function evaluateMtfAlignment(
     previousHistogramValues[timeframe] = previousHistogram;
     candleTimes[timeframe] = lastCandleTime;
 
-    // Strict flip rule: prior candle closed red with negative MACD histogram (< 0),
-    // and current candle at open price flipped positive (> 0).
     const strictCandleFlip =
       prevClosedRed &&
       previousHistogram !== null &&
@@ -235,8 +229,6 @@ function evaluateMtfAlignment(
 
   if (aligned) {
     if (previousSnapshot && !wasPreviouslyAligned) {
-      // Monitored root: isolate strictly the TF(s) that just transitioned
-      // from non-bullish to bullish to complete alignment.
       const newlyBullishTfs = REQUIRED_MTF_TFS.filter(
         (tf) =>
           previousSnapshot.values?.[tf] !== 'bullish' &&
@@ -264,8 +256,6 @@ function evaluateMtfAlignment(
         }
       }
     } else if (!previousSnapshot) {
-      // Initial 1D root discovery: show accurate last TF to flip bullish
-      // (preferring current strict flip, otherwise most recent historical flip).
       const strictCandidates = sortFlipCandidates(
         flippedBullish.map((tf) => ({
           timeframe: tf,
