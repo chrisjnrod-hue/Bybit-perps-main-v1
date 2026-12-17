@@ -41,6 +41,7 @@ const {
 } = require('./telegramFormatter');
 
 const { buildMarketData } = require('./marketData');
+const { getTradingViewRatingsBatch } = require('./tradingviewRating');
 const { setupKeepAlive } = require('./keepalive');
 
 const TIMEFRAMES = ['5', '15', '60', '240', 'D'];
@@ -58,11 +59,11 @@ const ROOT_SUMMARY_PREFIX = 'root-summary';
 const ALIGNMENT_PREFIX = 'mtf-alignment';
 const RECOMMENDATION_PREFIX = 'recommendation';
 
-const MARKET_DATA_CACHE_TTL_MS = 1000;
+const MARKET_DATA_CACHE_TTL_MS = 250;
 const EVALUATION_DEBOUNCE_MS = 200;
-const IMMEDIATE_EVALUATION_DEBOUNCE_MS = 500;
+const IMMEDIATE_EVALUATION_DEBOUNCE_MS = 250;
 const LIVE_ROOT_BATCH_WINDOW_MS = 1500;
-const TRADE_RANKING_WINDOW_MS = 1000;
+const TRADE_RANKING_WINDOW_MS = 500;
 const BOUNDARY_SETTLE_BUFFER_MS = 1500;
 const DAILY_OPEN_SETTLE_BUFFER_MS = 1000;
 const MTF_REFRESH_COOLDOWN_MS = 15000;
@@ -408,7 +409,7 @@ async function getDailyRoot(
       const fallbackDaily = await fetchKlinesWithRetry(
         symbol,
         'D',
-        200,
+        missingHistory ? 200 : 5,
         2
       );
 
@@ -1113,7 +1114,7 @@ function scheduleSymbolEvaluation(symbol, { immediate = false } = {}) {
 }
 
 async function processSymbol(symbol) {
-  if (!startupReady || batchScanRunning) {
+  if (!startupReady) {
     deferredSymbols.add(symbol);
     return;
   }
@@ -1533,6 +1534,19 @@ async function collectCurrentRoots(
 }
 
 async function dispatchRoots(roots) {
+  if (!Array.isArray(roots) || roots.length === 0) {
+    return;
+  }
+
+  await getTradingViewRatingsBatch(roots.map((root) => root.symbol)).catch(
+    (error) => {
+      console.warn(
+        '[strategyEngine] TradingView batch prewarm skipped:',
+        error.message
+      );
+    }
+  );
+
   const concurrency = Number(
     config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY
   );
@@ -1661,11 +1675,7 @@ async function runBoundaryScan() {
 }
 
 async function drainDeferredSymbols() {
-  if (
-    !startupReady ||
-    batchScanRunning ||
-    deferredSymbols.size === 0
-  ) {
+  if (!startupReady || deferredSymbols.size === 0) {
     return;
   }
 
