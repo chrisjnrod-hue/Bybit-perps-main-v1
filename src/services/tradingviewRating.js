@@ -1,9 +1,16 @@
 const config = require('../config');
 
 const ratingCache = new Map();
+const unavailableCache = new Map();
 let lastRequestAt = 0;
 let queueTail = Promise.resolve();
 let blockedUntil = 0;
+
+const UNAVAILABLE_CACHE_MS = Math.max(
+  5000,
+  Number(config.TRADINGVIEW_UNAVAILABLE_CACHE_MS || 20000)
+);
+const BATCH_CHUNK_SIZE = 10;
 
 function labelForScore(score) {
   if (score >= 0.5) return 'Strong Buy';
@@ -40,26 +47,68 @@ function buildTickerCandidates(cleanSymbol) {
     ? cleanSymbol.slice(0, -2)
     : cleanSymbol;
 
-  return [
-    ...new Set([
-      `BYBIT:${baseSymbol}.P`,
-      `BYBIT:${baseSymbol}`,
-      `BINANCE:${baseSymbol}.P`,
-      `BINANCE:${baseSymbol}`
-    ])
+  const candidates = [
+    `BYBIT:${baseSymbol}.P`,
+    `BYBIT:${baseSymbol}`,
+    `BINANCE:${baseSymbol}.P`,
+    `BINANCE:${baseSymbol}`,
+    `OKX:${baseSymbol}.P`,
+    `OKX:${baseSymbol}`,
+    `BITGET:${baseSymbol}.P`,
+    `BITGET:${baseSymbol}`,
+    `GATEIO:${baseSymbol}.P`,
+    `GATEIO:${baseSymbol}`,
+    `MEXC:${baseSymbol}.P`,
+    `MEXC:${baseSymbol}`
   ];
+
+  const multiplierMatch = baseSymbol.match(/^(1000000|10000|1000)(.+)$/);
+  if (multiplierMatch) {
+    const unscaled = multiplierMatch[2];
+    candidates.push(
+      `BINANCE:${unscaled}.P`,
+      `BINANCE:${unscaled}`,
+      `BYBIT:${unscaled}.P`,
+      `BYBIT:${unscaled}`,
+      `OKX:${unscaled}.P`,
+      `OKX:${unscaled}`
+    );
+  }
+
+  return [...new Set(candidates)];
+}
+
+function formatRating(score) {
+  const clamped = Math.max(-1, Math.min(1, Number(score)));
+  return {
+    available: true,
+    score: Number(clamped.toFixed(4)),
+    percent: Number((((clamped + 1) / 2) * 100).toFixed(1)),
+    label: labelForScore(clamped),
+    source: 'TradingView'
+  };
+}
+
+function unavailableResult(label = 'N/A') {
+  return {
+    available: false,
+    score: null,
+    percent: null,
+    label,
+    source: 'TradingView'
+  };
 }
 
 function enqueueThrottledRequest(taskFn) {
   const minIntervalMs = Math.max(
     100,
-    Number(config.TRADINGVIEW_MIN_REQUEST_INTERVAL_MS || 350)
+    Number(config.TRADINGVIEW_MIN_REQUEST_INTERVAL_MS || 150)
   );
 
   const run = async () => {
     const now = Date.now();
     if (now < blockedUntil) {
-      throw new Error('HTTP 403 backoff active');
+      throw new Error('HTTP 403/429 backoff active');
     }
 
     const waitMs = Math.max(0, lastRequestAt + minIntervalMs - now);
@@ -76,7 +125,7 @@ function enqueueThrottledRequest(taskFn) {
   return next;
 }
 
-async function queryTradingViewScanner(tickers, intervalSuffix) {
+async function postScannerTickers(tickers, intervalSuffix) {
   const recommendField = `Recommend.All${intervalSuffix}`;
   const endpoint =
     String(config.TRADINGVIEW_RATING_ENDPOINT || '').trim() ||
@@ -114,9 +163,9 @@ async function queryTradingViewScanner(tickers, intervalSuffix) {
         signal: controller.signal
       });
 
-      if (response.status === 403) {
+      if (response.status === 403 || response.status === 429) {
         blockedUntil = Date.now() + backoffMs;
-        throw new Error('HTTP 403');
+        throw new Error(`HTTP ${response.status}`);
       }
 
       if (!response.ok) {
@@ -124,66 +173,155 @@ async function queryTradingViewScanner(tickers, intervalSuffix) {
       }
 
       const payload = await response.json();
-      const rows = Array.isArray(payload?.data) ? payload.data : [];
-
-      for (const ticker of tickers) {
-        const match = rows.find(
-          (row) => String(row?.s || '').toUpperCase() === ticker.toUpperCase()
-        );
-        const val = match?.d?.[0];
-        if (typeof val === 'number' && Number.isFinite(val)) {
-          return Math.max(-1, Math.min(1, val));
-        }
-      }
-
-      return null;
+      return Array.isArray(payload?.data) ? payload.data : [];
     } finally {
       clearTimeout(timeout);
     }
   });
 }
 
+function extractScoreFromRows(rows, tickers) {
+  const rowMap = new Map();
+  for (const row of rows) {
+    const key = String(row?.s || '').toUpperCase();
+    const val = row?.d?.[0];
+    if (key && typeof val === 'number' && Number.isFinite(val)) {
+      rowMap.set(key, val);
+    }
+  }
+
+  for (const ticker of tickers) {
+    const val = rowMap.get(ticker.toUpperCase());
+    if (typeof val === 'number' && Number.isFinite(val)) {
+      return Math.max(-1, Math.min(1, val));
+    }
+  }
+
+  return null;
+}
+
+async function getTradingViewRatingsBatch(symbols = []) {
+  if (!isEnabled(config.TRADINGVIEW_RATING_ENABLED)) {
+    return new Map();
+  }
+
+  const now = Date.now();
+  const cacheMs = Math.max(
+    0,
+    Number(config.TRADINGVIEW_RATING_CACHE_MS || 60000)
+  );
+  const results = new Map();
+
+  if (now < blockedUntil) {
+    return results;
+  }
+
+  const toFetch = [];
+  const uniqueSymbols = [
+    ...new Set(
+      (symbols || [])
+        .map((s) => String(s || '').trim().toUpperCase())
+        .filter(Boolean)
+    )
+  ];
+
+  for (const cleanSymbol of uniqueSymbols) {
+    const cached = ratingCache.get(cleanSymbol);
+    if (cached && now - cached.timestamp < cacheMs) {
+      results.set(cleanSymbol, cached.rating);
+      continue;
+    }
+
+    const negCachedAt = unavailableCache.get(cleanSymbol) || 0;
+    if (now - negCachedAt < UNAVAILABLE_CACHE_MS) {
+      results.set(cleanSymbol, unavailableResult());
+      continue;
+    }
+
+    toFetch.push(cleanSymbol);
+  }
+
+  if (toFetch.length === 0) {
+    return results;
+  }
+
+  const intervalSuffix = mapIntervalSuffix(
+    config.TRADINGVIEW_RATING_INTERVAL || '1D'
+  );
+
+  for (let i = 0; i < toFetch.length; i += BATCH_CHUNK_SIZE) {
+    if (Date.now() < blockedUntil) {
+      break;
+    }
+
+    const chunkSymbols = toFetch.slice(i, i + BATCH_CHUNK_SIZE);
+    const candidatesBySymbol = new Map();
+    const allTickers = new Set();
+
+    for (const sym of chunkSymbols) {
+      const candidates = buildTickerCandidates(sym);
+      candidatesBySymbol.set(sym, candidates);
+      for (const ticker of candidates) {
+        allTickers.add(ticker);
+      }
+    }
+
+    try {
+      const rows = await postScannerTickers([...allTickers], intervalSuffix);
+      const fetchedAt = Date.now();
+
+      for (const sym of chunkSymbols) {
+        const score = extractScoreFromRows(rows, candidatesBySymbol.get(sym));
+        if (score !== null) {
+          const rating = formatRating(score);
+          ratingCache.set(sym, { timestamp: fetchedAt, rating });
+          unavailableCache.delete(sym);
+          results.set(sym, rating);
+        } else {
+          unavailableCache.set(sym, fetchedAt);
+          results.set(sym, unavailableResult());
+        }
+      }
+    } catch (error) {
+      console.error(
+        `[tradingviewRating] Batch scanner request failed:`,
+        error.message
+      );
+    }
+  }
+
+  return results;
+}
+
 async function getTradingViewRating(symbol) {
   const cleanSymbol = String(symbol || '').trim().toUpperCase();
 
   if (!cleanSymbol) {
-    return {
-      available: false,
-      score: null,
-      percent: null,
-      label: 'N/A',
-      source: 'TradingView'
-    };
+    return unavailableResult();
   }
 
   if (!isEnabled(config.TRADINGVIEW_RATING_ENABLED)) {
-    return {
-      available: false,
-      score: null,
-      percent: null,
-      label: 'Disabled',
-      source: 'TradingView'
-    };
+    return unavailableResult('Disabled');
   }
 
+  const now = Date.now();
   const cacheMs = Math.max(
     0,
     Number(config.TRADINGVIEW_RATING_CACHE_MS || 60000)
   );
   const cached = ratingCache.get(cleanSymbol);
 
-  if (cached && Date.now() - cached.timestamp < cacheMs) {
+  if (cached && now - cached.timestamp < cacheMs) {
     return cached.rating;
   }
 
-  if (Date.now() < blockedUntil) {
-    return {
-      available: false,
-      score: null,
-      percent: null,
-      label: 'N/A',
-      source: 'TradingView'
-    };
+  const negCachedAt = unavailableCache.get(cleanSymbol) || 0;
+  if (now - negCachedAt < UNAVAILABLE_CACHE_MS) {
+    return unavailableResult();
+  }
+
+  if (now < blockedUntil) {
+    return unavailableResult();
   }
 
   const intervalSuffix = mapIntervalSuffix(
@@ -192,38 +330,24 @@ async function getTradingViewRating(symbol) {
   const tickers = buildTickerCandidates(cleanSymbol);
 
   try {
-    let score = await queryTradingViewScanner(tickers, intervalSuffix);
-
-    if (score === null && Date.now() >= blockedUntil) {
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      score = await queryTradingViewScanner(tickers, intervalSuffix);
-    }
+    const rows = await postScannerTickers(tickers, intervalSuffix);
+    const score = extractScoreFromRows(rows, tickers);
 
     if (score === null) {
+      unavailableCache.set(cleanSymbol, Date.now());
       console.warn(
         `[tradingviewRating] No Recommend.All data returned for ${tickers.join(', ')}`
       );
-      return {
-        available: false,
-        score: null,
-        percent: null,
-        label: 'N/A',
-        source: 'TradingView'
-      };
+      return unavailableResult();
     }
 
-    const rating = {
-      available: true,
-      score: Number(score.toFixed(4)),
-      percent: Number((((score + 1) / 2) * 100).toFixed(1)),
-      label: labelForScore(score),
-      source: 'TradingView'
-    };
+    const rating = formatRating(score);
 
     ratingCache.set(cleanSymbol, {
       timestamp: Date.now(),
       rating
     });
+    unavailableCache.delete(cleanSymbol);
 
     return rating;
   } catch (error) {
@@ -232,17 +356,12 @@ async function getTradingViewRating(symbol) {
       error.message
     );
 
-    return {
-      available: false,
-      score: null,
-      percent: null,
-      label: 'N/A',
-      source: 'TradingView'
-    };
+    return unavailableResult();
   }
 }
 
 module.exports = {
   getTradingViewRating,
+  getTradingViewRatingsBatch,
   labelForScore
 };
