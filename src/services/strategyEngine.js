@@ -297,11 +297,49 @@ async function fetchKlinesWithRetry(
 }
 
 async function getMtfCandlesParallel(symbol) {
+  const nowMs = Date.now();
+
   const entries = await Promise.all(
-    MTF_TIMEFRAMES.map(async (timeframe) => [
-      timeframe,
-      await getCandles(symbol, timeframe)
-    ])
+    MTF_TIMEFRAMES.map(async (timeframe) => {
+      let candles = await getCandles(symbol, timeframe);
+
+      const tfMs = BYBIT_TF_MS[timeframe] || 0;
+      const expectedOpenTime =
+        tfMs > 0
+          ? Math.floor(Math.max(0, nowMs - 2000) / tfMs) * tfMs
+          : 0;
+
+      const latestStoredTime =
+        Array.isArray(candles) && candles.length > 0
+          ? Number(candles[candles.length - 1]?.open_time || 0)
+          : 0;
+
+      if (
+        !Array.isArray(candles) ||
+        candles.length < 27 ||
+        (expectedOpenTime > 0 && latestStoredTime < expectedOpenTime)
+      ) {
+        try {
+          const fresh = await fetchKlinesWithRetry(
+            symbol,
+            timeframe,
+            200,
+            2
+          );
+
+          if (fresh.length > 0) {
+            await saveKlines(symbol, timeframe, fresh);
+            candles = await getCandles(symbol, timeframe);
+          }
+        } catch (error) {
+          console.warn(
+            `[strategyEngine] MTF fallback fetch failed for ${symbol} ${timeframe}: ${error.message}`
+          );
+        }
+      }
+
+      return [timeframe, candles];
+    })
   );
 
   return Object.fromEntries(entries);
@@ -878,7 +916,12 @@ async function evaluateSymbol(
     await recordSignal(signal);
 
     if (sendAlerts) {
-      if (startupReady && !batchScanRunning && detectedRoot) {
+      if (
+        startupReady &&
+        !batchScanRunning &&
+        detectedRoot &&
+        !isBoundaryScanEnabled()
+      ) {
         queueLiveRootSummary(candidateRoot.root);
       }
 
@@ -908,23 +951,30 @@ async function evaluateSymbol(
   }
 }
 
-function normalizeWsCandle(msg) {
-  const candle = msg?.data?.[0] || msg?.data;
+function normalizeWsCandles(msg) {
+  const rawList = Array.isArray(msg?.data)
+    ? msg.data
+    : msg?.data
+      ? [msg.data]
+      : [];
 
-  if (!candle) {
-    return null;
-  }
-
-  return {
-    open_time: Number(
-      candle.start || candle.t || candle.open_time || 0
-    ),
-    open: Number(candle.open || candle.o || 0),
-    high: Number(candle.high || candle.h || 0),
-    low: Number(candle.low || candle.l || 0),
-    close: Number(candle.close || candle.c || 0),
-    volume: Number(candle.volume || candle.v || 0)
-  };
+  return rawList
+    .filter(Boolean)
+    .map((candle) => ({
+      open_time: Number(
+        candle.start || candle.t || candle.open_time || 0
+      ),
+      open: Number(candle.open || candle.o || 0),
+      high: Number(candle.high || candle.h || 0),
+      low: Number(candle.low || candle.l || 0),
+      close: Number(candle.close || candle.c || 0),
+      volume: Number(candle.volume || candle.v || 0)
+    }))
+    .filter(
+      (candle) =>
+        Number.isFinite(candle.open_time) && candle.open_time > 0
+    )
+    .sort((a, b) => a.open_time - b.open_time);
 }
 
 function parseKlineTopic(topic) {
@@ -947,45 +997,58 @@ async function handleKline(msg) {
     return;
   }
 
-  const candle = normalizeWsCandle(msg);
+  const candles = normalizeWsCandles(msg);
 
-  if (!candle?.open_time) {
+  if (candles.length === 0) {
     return;
   }
 
   const bufferKey = `${details.symbol}:${details.timeframe}`;
-  const previousOpenTime = lastKlineOpenTimeByKey.get(bufferKey) || 0;
-  const isNewCandleOpen = candle.open_time > previousOpenTime;
+  let hasNewCandleOpen = false;
 
-  if (isNewCandleOpen) {
-    lastKlineOpenTimeByKey.set(bufferKey, candle.open_time);
-    const seqMap = lastKlineOpenSeqBySymbol.get(details.symbol) || {};
-    seqMap[details.timeframe] = ++klineArrivalSeq;
-    lastKlineOpenSeqBySymbol.set(details.symbol, seqMap);
+  for (const candle of candles) {
+    const previousOpenTime =
+      lastKlineOpenTimeByKey.get(bufferKey) || 0;
+
+    if (candle.open_time > previousOpenTime) {
+      hasNewCandleOpen = true;
+      lastKlineOpenTimeByKey.set(bufferKey, candle.open_time);
+
+      const seqMap =
+        lastKlineOpenSeqBySymbol.get(details.symbol) || {};
+      seqMap[details.timeframe] = ++klineArrivalSeq;
+      lastKlineOpenSeqBySymbol.set(details.symbol, seqMap);
+    }
+
+    if (seedingHistory) {
+      const previous = bufferedKlines.get(bufferKey);
+
+      if (
+        !previous ||
+        candle.open_time >= previous.candle.open_time
+      ) {
+        bufferedKlines.set(bufferKey, {
+          symbol: details.symbol,
+          timeframe: details.timeframe,
+          candle
+        });
+      }
+    }
   }
 
   if (seedingHistory) {
-    const previous = bufferedKlines.get(bufferKey);
-
-    if (
-      !previous ||
-      candle.open_time >= previous.candle.open_time
-    ) {
-      bufferedKlines.set(bufferKey, {
-        symbol: details.symbol,
-        timeframe: details.timeframe,
-        candle
-      });
-    }
-
     return;
   }
 
   try {
-    await saveKline(details.symbol, details.timeframe, candle);
+    if (candles.length === 1) {
+      await saveKline(details.symbol, details.timeframe, candles[0]);
+    } else {
+      await saveKlines(details.symbol, details.timeframe, candles);
+    }
 
     scheduleSymbolEvaluation(details.symbol, {
-      immediate: isNewCandleOpen || details.timeframe === 'D'
+      immediate: hasNewCandleOpen || details.timeframe === 'D'
     });
 
     const syncIntraday =
