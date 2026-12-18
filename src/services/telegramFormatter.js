@@ -182,7 +182,7 @@ function formatRecommendationTelegram(item) {
       ? `${Number(item.tvScore).toFixed(2)} / 1 (${item.tvScoreLabel || 'unrated'})`
       : 'N/A (unavailable)';
 
-  return [
+  const lines = [
     `Recommended Trade: ${item.symbol}`,
     `Action: ${item.action}`,
     `TradingView technical rating: ${tvRating}`,
@@ -190,7 +190,37 @@ function formatRecommendationTelegram(item) {
     `MTF Status: ${item.mtfStatus} [${tfString}]`,
     `Liquidity: ${item.liquidity}`,
     `Reason: ${item.reason}`
-  ].join('\n');
+  ];
+
+  const plan = item.plan;
+  if (plan && typeof plan === 'object') {
+    if (plan.network) {
+      lines.push(`Network: ${plan.network}`);
+    }
+    if (Number.isFinite(Number(plan.price)) && Number(plan.price) > 0) {
+      lines.push(`Entry: ${plan.price}`);
+    }
+    if (Number.isFinite(Number(plan.stopLoss)) && Number(plan.stopLoss) > 0) {
+      lines.push(`SL: ${plan.stopLoss}`);
+    }
+    if (Number.isFinite(Number(plan.takeProfit)) && Number(plan.takeProfit) > 0) {
+      lines.push(`TP: ${plan.takeProfit}`);
+    }
+    if (Number.isFinite(Number(plan.qty)) && Number(plan.qty) > 0) {
+      lines.push(`Qty: ${plan.qty}`);
+    }
+    if (
+      Number.isFinite(Number(plan.notionalSizeUsd)) &&
+      Number(plan.notionalSizeUsd) > 0
+    ) {
+      lines.push(`Notional: $${Number(plan.notionalSizeUsd).toFixed(2)}`);
+    }
+    if (Number.isFinite(Number(plan.leverage)) && Number(plan.leverage) > 0) {
+      lines.push(`Leverage: ${plan.leverage}x`);
+    }
+  }
+
+  return lines.join('\n');
 }
 
 module.exports = {
