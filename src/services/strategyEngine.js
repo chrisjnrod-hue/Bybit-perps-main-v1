@@ -88,6 +88,8 @@ let boundaryScanRunning = false;
 let dailyOpenScanRunning = false;
 let cleanupRunning = false;
 let tradeSyncRunning = false;
+let tradeFlushRunning = false;
+let tradeFlushPending = false;
 let lastCleanupAt = 0;
 let lastDailyOpenBoundaryAt = 0;
 let tradeQueueTimer = null;
@@ -190,6 +192,18 @@ function getCurrentDailyOpenTime(nowMs = Date.now()) {
   return Math.floor(nowMs / BYBIT_TF_MS.D) * BYBIT_TF_MS.D;
 }
 
+function isOpenTradesEnabled() {
+  if (typeof config.ENABLE_OPEN_TRADES === 'boolean') {
+    return config.ENABLE_OPEN_TRADES;
+  }
+
+  const raw = String(config.ENABLE_OPEN_TRADES ?? 'false')
+    .trim()
+    .toLowerCase();
+
+  return raw === 'true' || raw === '1' || raw === 'yes' || raw === 'on';
+}
+
 function hasLiveAccountConfig() {
   return Boolean(
     config.BYBIT_API_KEY &&
@@ -197,6 +211,10 @@ function hasLiveAccountConfig() {
       String(config.BYBIT_API_KEY).trim() &&
       String(config.BYBIT_API_SECRET).trim()
   );
+}
+
+function shouldQueueTrades() {
+  return isOpenTradesEnabled() && hasLiveAccountConfig();
 }
 
 function dailySignalKey(signal) {
@@ -619,13 +637,13 @@ function queueTradeCandidate(signal, marketData) {
     topOfBookDepthUsd: Number(marketData?.topOfBookDepthUsd || 0)
   };
 
+  const key = dailySignalKey(signal);
   const eligibility = shouldOpenTrade(signal, market);
 
   if (!eligibility.open) {
+    tradeCandidates.delete(key);
     return;
   }
-
-  const key = dailySignalKey(signal);
 
   tradeCandidates.set(key, {
     signal,
@@ -644,101 +662,132 @@ function queueTradeCandidate(signal, marketData) {
 }
 
 async function flushTradeCandidateQueue() {
-  const ranked = rankTradeCandidates([...tradeCandidates.values()]);
-  tradeCandidates.clear();
-
-  if (ranked.length === 0) {
+  if (tradeFlushRunning) {
+    tradeFlushPending = true;
     return;
   }
 
-  const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
-  const currentOpenTrades = await countOpenTrades();
-  const availableSlots = Math.max(
-    0,
-    maxOpenTrades - currentOpenTrades
-  );
+  tradeFlushRunning = true;
 
-  if (availableSlots <= 0) {
-    return;
-  }
+  try {
+    do {
+      tradeFlushPending = false;
 
-  const keyed = ranked.map((candidate) => ({
-    ...candidate,
-    key: persistentNotificationKey(
-      RECOMMENDATION_PREFIX,
-      candidate.signal
-    )
-  }));
-
-  const sentFlags = await Promise.all(
-    keyed.map((item) => notificationWasSent(item.key))
-  );
-
-  const eligibleBatch = keyed
-    .filter((item, idx) => {
-      if (sentFlags[idx]) {
-        return false;
+      if (!shouldQueueTrades()) {
+        tradeCandidates.clear();
+        continue;
       }
 
-      return shouldOpenTrade(item.signal, item.market).open;
-    })
-    .slice(0, availableSlots);
+      const ranked = rankTradeCandidates([...tradeCandidates.values()]);
+      tradeCandidates.clear();
 
-  if (eligibleBatch.length === 0) {
-    return;
-  }
-
-  const tradeConcurrency = Number(
-    config.TRADE_CONCURRENCY || DEFAULT_TRADE_CONCURRENCY
-  );
-
-  await mapWithConcurrency(
-    eligibleBatch,
-    tradeConcurrency,
-    async ({ signal, market, key }) => {
-      try {
-        const plan = buildTradePlan(signal, market);
-        const savedTrade = await ensureTradeFromSignal(signal, plan);
-
-        if (!savedTrade) {
-          return;
-        }
-
-        const result = await sendTelegramBlock(
-          formatRecommendationTelegram({
-            symbol: signal.symbol,
-            action: 'open',
-            tvScore: signal.tvScore,
-            tvScoreAvailable: signal.tvScoreAvailable,
-            tvScorePercent: signal.tvScorePercent,
-            tvScoreLabel: signal.tvScoreLabel,
-            customScore: signal.customScore,
-            customScoreLabel: signal.customScoreLabel,
-            mtfStatus: signal.mtfStatus,
-            mtfValues: signal.mtfValues,
-            liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
-            reason: signal.reason,
-            plan
-          }),
-          key
-        );
-
-        if (result) {
-          await markNotificationSent(
-            key,
-            signal.symbol,
-            signal.dailyCandleTime,
-            signal.reason
-          );
-        }
-      } catch (error) {
-        console.error(
-          `Trade candidate processing failed for ${signal.symbol}:`,
-          error.message
-        );
+      if (ranked.length === 0) {
+        continue;
       }
-    }
-  );
+
+      const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
+      const currentOpenTrades = await countOpenTrades();
+      const availableSlots = Math.max(
+        0,
+        maxOpenTrades - currentOpenTrades
+      );
+
+      if (availableSlots <= 0) {
+        continue;
+      }
+
+      const keyed = ranked.map((candidate) => ({
+        ...candidate,
+        key: persistentNotificationKey(
+          RECOMMENDATION_PREFIX,
+          candidate.signal
+        )
+      }));
+
+      const sentFlags = await Promise.all(
+        keyed.map((item) => notificationWasSent(item.key))
+      );
+
+      const eligibleBatch = keyed
+        .filter((item, idx) => {
+          if (sentFlags[idx]) {
+            return false;
+          }
+
+          return shouldOpenTrade(item.signal, item.market).open;
+        })
+        .slice(0, availableSlots);
+
+      if (eligibleBatch.length === 0) {
+        continue;
+      }
+
+      const tradeConcurrency = Number(
+        config.TRADE_CONCURRENCY || DEFAULT_TRADE_CONCURRENCY
+      );
+
+      await mapWithConcurrency(
+        eligibleBatch,
+        tradeConcurrency,
+        async ({ signal, market, key }) => {
+          try {
+            const plan = buildTradePlan(signal, market);
+            const savedTrade = await ensureTradeFromSignal(signal, plan);
+
+            if (!savedTrade) {
+              return;
+            }
+
+            const executedPlan = {
+              ...plan,
+              price: Number(savedTrade.entry_price || plan.price),
+              stopLoss: Number(savedTrade.stop_loss || plan.stopLoss),
+              takeProfit: Number(savedTrade.take_profit || plan.takeProfit),
+              qty: savedTrade._qty ?? plan.qty,
+              notionalSizeUsd:
+                savedTrade._notionalSizeUsd ?? plan.notionalSizeUsd,
+              network: savedTrade._network ?? plan.network
+            };
+
+            const result = await sendTelegramBlock(
+              formatRecommendationTelegram({
+                symbol: signal.symbol,
+                action: 'open',
+                tvScore: signal.tvScore,
+                tvScoreAvailable: signal.tvScoreAvailable,
+                tvScorePercent: signal.tvScorePercent,
+                tvScoreLabel: signal.tvScoreLabel,
+                customScore: signal.customScore,
+                customScoreLabel: signal.customScoreLabel,
+                mtfStatus: signal.mtfStatus,
+                mtfValues: signal.mtfValues,
+                liquidity: signal.liquidity?.valid ? 'valid' : 'invalid',
+                reason: signal.reason,
+                plan: executedPlan
+              }),
+              key
+            );
+
+            if (result) {
+              await markNotificationSent(
+                key,
+                signal.symbol,
+                signal.dailyCandleTime,
+                signal.reason
+              );
+            }
+          } catch (error) {
+            console.error(
+              `Trade candidate processing failed for ${signal.symbol}:`,
+              error.message
+            );
+          }
+        }
+      );
+    } while (tradeFlushPending);
+  } finally {
+    tradeFlushRunning = false;
+  }
 }
 
 function queueLiveRootSummary(root) {
@@ -966,7 +1015,7 @@ async function evaluateSymbol(
         rootDiscovered
       );
 
-      if (hasLiveAccountConfig()) {
+      if (shouldQueueTrades()) {
         queueTradeCandidate(signal, marketData);
       }
     }
@@ -1899,6 +1948,19 @@ async function bootstrapStrategy() {
 
   if (isDailyOpenScanEnabled()) {
     scheduleNextDailyOpenBoundary();
+  }
+
+  const tradeSyncInterval = Number(
+    config.TRADE_SYNC_INTERVAL_MS || 60 * 1000
+  );
+
+  if (tradeSyncInterval > 0) {
+    const tradeSyncTimer = setInterval(
+      () => void syncOpenTradesFromMarket(),
+      tradeSyncInterval
+    );
+
+    tradeSyncTimer.unref?.();
   }
 
   if (isBoundaryScanEnabled()) {
