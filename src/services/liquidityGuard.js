@@ -14,11 +14,96 @@ try {
   // config.js not found; using built-in defaults below
 }
 
-const CONFIG = {
-  baseUrl:
+function getHttpTimeoutMs() {
+  const configured = Number(
+    process.env.BYBIT_HTTP_TIMEOUT_MS ??
+      userConfig.BYBIT_HTTP_TIMEOUT_MS ??
+      userConfig.BYBIT_REST_TIMEOUT_MS ??
+      10000
+  );
+  return Number.isFinite(configured) && configured >= 1000 ? configured : 10000;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = getHttpTimeoutMs()) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } catch (error) {
+    if (error?.name === 'AbortError') {
+      throw new Error(`HTTP request timed out after ${timeoutMs}ms: ${url}`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function resolveBybitBaseUrl(cfg = userConfig) {
+  const explicitOrderBase = String(
+    process.env.BYBIT_ORDER_BASE || cfg.BYBIT_ORDER_BASE || ''
+  ).trim();
+
+  if (explicitOrderBase) {
+    return explicitOrderBase.replace(/\/+$/, '');
+  }
+
+  const rawMainnet =
+    process.env.MAINNET !== undefined ? process.env.MAINNET : cfg.MAINNET;
+  const rawTestnet =
+    process.env.BYBIT_USE_TESTNET !== undefined
+      ? process.env.BYBIT_USE_TESTNET
+      : cfg.BYBIT_USE_TESTNET;
+
+  const mainnetDisabled =
+    rawMainnet === false ||
+    String(rawMainnet ?? 'true').trim().toLowerCase() === 'false' ||
+    String(rawMainnet ?? 'true').trim() === '0';
+
+  const testnetExplicit =
+    rawTestnet === true ||
+    String(rawTestnet || '').trim().toLowerCase() === 'true' ||
+    String(rawTestnet || '').trim() === '1';
+
+  const useTestnet = mainnetDisabled || testnetExplicit;
+
+  if (useTestnet) {
+    return 'https://api-testnet.bybit.com';
+  }
+
+  const fallbackMainnetUrl = String(
     process.env.BYBIT_API_URL ||
-    userConfig.BYBIT_API_URL ||
-    'https://api.bybit.com',
+      cfg.BYBIT_API_URL ||
+      process.env.BYBIT_REST_BASE ||
+      cfg.BYBIT_REST_BASE ||
+      'https://api.bybit.com'
+  ).trim();
+
+  return fallbackMainnetUrl.replace(/\/+$/, '');
+}
+
+function resolveBybitNetwork(cfg = userConfig) {
+  const baseUrl = resolveBybitBaseUrl(cfg);
+  const isTestnet = /testnet/i.test(baseUrl);
+  return {
+    baseUrl,
+    network: isTestnet ? 'testnet' : 'mainnet',
+    isMainnet: !isTestnet,
+    isTestnet
+  };
+}
+
+const resolvedEnv = resolveBybitNetwork(userConfig);
+
+const CONFIG = {
+  baseUrl: resolvedEnv.baseUrl,
+  network: resolvedEnv.network,
+  isMainnet: resolvedEnv.isMainnet,
   apiKey: process.env.BYBIT_API_KEY || userConfig.BYBIT_API_KEY || '',
   apiSecret:
     process.env.BYBIT_API_SECRET || userConfig.BYBIT_API_SECRET || '',
@@ -32,18 +117,33 @@ const CONFIG = {
   category: userConfig.category || 'linear',
 
   // Risk & Sizing Parameters
-  riskPercentage: Number(userConfig.riskPercentage ?? 0.01), // 1% account risk per trade
-  stopLossPercentage: Number(userConfig.stopLossPercentage ?? 0.015), // 1.5% stop loss
-  takeProfitPercentage: Number(userConfig.takeProfitPercentage ?? 0.10), // 10.0% take profit
-  maxNumberOfOpenTrades: Number(userConfig.maxNumberOfOpenTrades ?? 3),
+  riskPercentage: Number(
+    userConfig.riskPercentage ?? userConfig.TARGET_POSITION_FRAC ?? 0.01
+  ), // 1% account risk per trade
+  stopLossPercentage: Number(
+    userConfig.stopLossPercentage ??
+      (Number.isFinite(Number(userConfig.DEFAULT_SL_PERCENT))
+        ? Number(userConfig.DEFAULT_SL_PERCENT) / 100
+        : 0.015)
+  ), // 1.5% stop loss
+  takeProfitPercentage: Number(
+    userConfig.takeProfitPercentage ??
+      (Number.isFinite(Number(userConfig.DEFAULT_TP_PERCENT))
+        ? Number(userConfig.DEFAULT_TP_PERCENT) / 100
+        : 0.1)
+  ), // take profit
+  maxNumberOfOpenTrades: Number(
+    userConfig.maxNumberOfOpenTrades ?? userConfig.MAX_OPEN_TRADES ?? 3
+  ),
   minNotional: Number(userConfig.minNotional ?? 5.0), // Bybit linear minimum ($5 USDT)
 
   // Liquidity & Microstructure Thresholds
   maxAllowedSpreadPct: Number(
-    userConfig.maxAllowedSpread ? userConfig.maxAllowedSpread * 100 : 0.12
+    userConfig.MAX_ALLOWED_SPREAD_PCT ??
+      (userConfig.maxAllowedSpread ? userConfig.maxAllowedSpread * 100 : 0.12)
   ), // 0.12% max spread
   depthBandPct: Number(userConfig.depthBandPct ?? 0.005), // Measure order book within 0.5% of mid-price
-  maxDepthImpact: Number(userConfig.maxDepthImpact ?? 0.10), // Cap order at 10% of available book depth
+  maxDepthImpact: Number(userConfig.maxDepthImpact ?? 0.1), // Cap order at 10% of available book depth
   scanIntervalMs: Number(userConfig.scanIntervalMs ?? 60000) // Auto-scan every 60 seconds when run directly
 };
 
@@ -56,6 +156,10 @@ function setCurrentOpenTrades(value) {
 
 function getCurrentOpenTrades() {
   return currentOpenTrades;
+}
+
+function getActiveBaseUrl() {
+  return resolveBybitBaseUrl(userConfig);
 }
 
 /**
@@ -71,14 +175,20 @@ function signRequest(timestamp, apiKey, secret, queryString) {
  * or falls back to configured fallbackEquityUsd when API keys are omitted.
  */
 async function getAccountEquity(accountType = CONFIG.accountType) {
-  if (!CONFIG.apiKey || !CONFIG.apiSecret) {
+  const apiKey = process.env.BYBIT_API_KEY || userConfig.BYBIT_API_KEY || CONFIG.apiKey;
+  const apiSecret =
+    process.env.BYBIT_API_SECRET || userConfig.BYBIT_API_SECRET || CONFIG.apiSecret;
+  const baseUrl = getActiveBaseUrl();
+
+  if (!apiKey || !apiSecret) {
     const fallbackEquity = Number(CONFIG.fallbackEquityUsd);
     if (Number.isFinite(fallbackEquity) && fallbackEquity > 0) {
       return {
         totalEquityUsd: fallbackEquity,
         walletBalanceUsd: fallbackEquity,
         availableBalanceUsd: fallbackEquity,
-        source: 'fallback'
+        source: 'fallback',
+        network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
       };
     }
 
@@ -90,19 +200,14 @@ async function getAccountEquity(accountType = CONFIG.accountType) {
   const timestamp = Date.now().toString();
   const recvWindow = '5000';
   const queryString = `accountType=${accountType}`;
-  const signature = signRequest(
-    timestamp,
-    CONFIG.apiKey,
-    CONFIG.apiSecret,
-    queryString
-  );
+  const signature = signRequest(timestamp, apiKey, apiSecret, queryString);
 
-  const response = await fetch(
-    `${CONFIG.baseUrl}/v5/account/wallet-balance?${queryString}`,
+  const response = await fetchWithTimeout(
+    `${baseUrl}/v5/account/wallet-balance?${queryString}`,
     {
       method: 'GET',
       headers: {
-        'X-BAPI-API-KEY': CONFIG.apiKey,
+        'X-BAPI-API-KEY': apiKey,
         'X-BAPI-SIGN': signature,
         'X-BAPI-TIMESTAMP': timestamp,
         'X-BAPI-RECV-WINDOW': recvWindow,
@@ -132,7 +237,8 @@ async function getAccountEquity(accountType = CONFIG.accountType) {
     totalEquityUsd: totalEquity,
     walletBalanceUsd: Number(usdtCoin.walletBalance || totalEquity),
     availableBalanceUsd: Number(usdtCoin.availableToWithdraw || totalEquity),
-    source: 'bybit'
+    source: 'bybit',
+    network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
   };
 }
 
@@ -142,22 +248,22 @@ async function getAccountEquity(accountType = CONFIG.accountType) {
  */
 function checkLiquidity(symbolInfo = {}, targetPositionUsd = 0) {
   const volume24hUsd = Number(symbolInfo.volume24hUsd || 0);
-  const spreadPct = Number(symbolInfo.spreadPct || 0);
+  const spreadPct = Number(symbolInfo.spreadPct);
   const topOfBookDepthUsd = Number(symbolInfo.topOfBookDepthUsd || 0);
 
   if (!Number.isFinite(targetPositionUsd) || targetPositionUsd <= 0) {
     return { valid: false, reason: 'invalid_target_position' };
   }
 
-  if (spreadPct > CONFIG.maxAllowedSpreadPct) {
+  if (!Number.isFinite(spreadPct) || spreadPct < 0 || spreadPct > CONFIG.maxAllowedSpreadPct) {
     return { valid: false, reason: 'spread_too_high' };
   }
 
-  if (volume24hUsd < targetPositionUsd * 2) {
+  if (!Number.isFinite(volume24hUsd) || volume24hUsd < targetPositionUsd * 2) {
     return { valid: false, reason: 'insufficient_24h_volume' };
   }
 
-  if (topOfBookDepthUsd < targetPositionUsd) {
+  if (!Number.isFinite(topOfBookDepthUsd) || topOfBookDepthUsd < targetPositionUsd) {
     return { valid: false, reason: 'insufficient_top_depth' };
   }
 
@@ -171,6 +277,7 @@ async function scanLiquidSymbols(
   category = CONFIG.category,
   preFetchedEquityUsd = null
 ) {
+  const baseUrl = getActiveBaseUrl();
   const equityUsd =
     preFetchedEquityUsd ?? (await getAccountEquity()).totalEquityUsd;
 
@@ -194,8 +301,8 @@ async function scanLiquidSymbols(
   const riskAmountUsd = equityUsd * CONFIG.riskPercentage;
   const targetPositionUsd = riskAmountUsd / CONFIG.stopLossPercentage;
 
-  const response = await fetch(
-    `${CONFIG.baseUrl}/v5/market/tickers?category=${encodeURIComponent(category)}`
+  const response = await fetchWithTimeout(
+    `${baseUrl}/v5/market/tickers?category=${encodeURIComponent(category)}`
   );
 
   if (!response.ok) {
@@ -221,7 +328,7 @@ async function scanLiquidSymbols(
 
     if (bidPrice <= 0 || askPrice <= 0) continue;
 
-    const spreadPct = ((askPrice - bidPrice) / askPrice) * 100;
+    const spreadPct = ((askPrice - bidPrice) / bidPrice) * 100;
     const topOfBookDepthUsd = Math.min(
       bidPrice * bidSize,
       askPrice * askSize
@@ -263,8 +370,17 @@ async function analyzeOrderBook(
   side = 'Buy',
   thresholdPct = CONFIG.depthBandPct
 ) {
-  const endpoint = `/v5/market/orderbook?category=${CONFIG.category}&symbol=${symbol}&limit=50`;
-  const response = await fetch(`${CONFIG.baseUrl}${endpoint}`);
+  const baseUrl = getActiveBaseUrl();
+  const normalizedSide =
+    String(side || 'Buy').toLowerCase() === 'sell' ||
+    String(side || 'Buy').toLowerCase() === 'short'
+      ? 'Sell'
+      : 'Buy';
+
+  const endpoint = `/v5/market/orderbook?category=${encodeURIComponent(
+    CONFIG.category
+  )}&symbol=${encodeURIComponent(symbol)}&limit=50`;
+  const response = await fetchWithTimeout(`${baseUrl}${endpoint}`);
 
   if (!response.ok) {
     throw new Error(`HTTP error fetching orderbook: ${response.status}`);
@@ -289,7 +405,7 @@ async function analyzeOrderBook(
 
   let targetDepthValueUsd = 0;
 
-  if (side === 'Buy') {
+  if (normalizedSide === 'Buy') {
     for (const [priceStr, sizeStr] of asks) {
       const price = parseFloat(priceStr);
       const size = parseFloat(sizeStr);
@@ -323,30 +439,49 @@ async function analyzeOrderBook(
 /**
  * 5. Core Pre-Trade Evaluator: Combines Equity Scaling + 50-Level Depth Guards
  */
-async function evaluateAndSizeTrade(symbol, side = 'Buy') {
-  if (currentOpenTrades >= CONFIG.maxNumberOfOpenTrades) {
+async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
+  const activeOpenTrades =
+    options.currentOpenTrades !== undefined
+      ? Number(options.currentOpenTrades || 0)
+      : currentOpenTrades;
+
+  if (activeOpenTrades >= CONFIG.maxNumberOfOpenTrades) {
     return {
       execute: false,
       reason: 'MAX_TRADES_REACHED',
-      details: `${currentOpenTrades}/${CONFIG.maxNumberOfOpenTrades} open trades`
+      details: `${activeOpenTrades}/${CONFIG.maxNumberOfOpenTrades} open trades`
     };
   }
 
+  const normalizedSide =
+    String(side || 'Buy').toLowerCase() === 'sell' ||
+    String(side || 'Buy').toLowerCase() === 'short'
+      ? 'Sell'
+      : 'Buy';
+
   try {
     // Step 1: Fetch equity (live or fallback) and compute risk-adjusted target size
-    const { totalEquityUsd } = await getAccountEquity();
+    const { totalEquityUsd, network } = await getAccountEquity();
+    if (!Number.isFinite(totalEquityUsd) || totalEquityUsd <= 0) {
+      return {
+        execute: false,
+        reason: 'INVALID_ACCOUNT_EQUITY',
+        details: `equity=${totalEquityUsd}`
+      };
+    }
+
     const riskAmountUsd = totalEquityUsd * CONFIG.riskPercentage;
     const rawPositionNotional = riskAmountUsd / CONFIG.stopLossPercentage;
 
     // Step 2: Inspect 50-level order book depth on the execution side
-    const book = await analyzeOrderBook(symbol, side);
+    const book = await analyzeOrderBook(symbol, normalizedSide);
 
     // Guard A: Spread Check
-    if (book.spreadPct > CONFIG.maxAllowedSpreadPct) {
+    if (!Number.isFinite(book.spreadPct) || book.spreadPct < 0 || book.spreadPct > CONFIG.maxAllowedSpreadPct) {
       return {
         execute: false,
         reason: 'EXCESSIVE_SPREAD',
-        spreadPct: Number(book.spreadPct.toFixed(4))
+        spreadPct: Number.isFinite(book.spreadPct) ? Number(book.spreadPct.toFixed(4)) : null
       };
     }
 
@@ -355,23 +490,33 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy') {
     const finalPositionNotional = Math.min(rawPositionNotional, maxSafeNotional);
 
     // Guard C: Bybit Minimum Notional Enforcement
-    if (finalPositionNotional < CONFIG.minNotional) {
+    if (!Number.isFinite(finalPositionNotional) || finalPositionNotional < CONFIG.minNotional) {
       return {
         execute: false,
         reason: 'BELOW_MIN_NOTIONAL',
-        calculatedNotional: Number(finalPositionNotional.toFixed(2)),
+        calculatedNotional: Number.isFinite(finalPositionNotional)
+          ? Number(finalPositionNotional.toFixed(2))
+          : 0,
         minRequired: CONFIG.minNotional
       };
     }
 
+    const referencePrice =
+      normalizedSide === 'Buy' ? book.bestAsk : book.bestBid;
+
     return {
       execute: true,
       symbol,
-      side,
+      side: normalizedSide,
+      network,
       accountEquityUsd: Number(totalEquityUsd.toFixed(2)),
       notionalSizeUsd: Number(finalPositionNotional.toFixed(2)),
+      referencePrice,
+      estimatedQty:
+        referencePrice > 0 ? finalPositionNotional / referencePrice : 0,
       scaledDownForDepth: finalPositionNotional < rawPositionNotional,
       spreadPct: Number(book.spreadPct.toFixed(4)),
+      targetDepthValueUsd: Number(book.targetDepthValueUsd.toFixed(2)),
       reason: 'OK'
     };
   } catch (error) {
@@ -386,6 +531,8 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy') {
 
 module.exports = {
   CONFIG,
+  resolveBybitBaseUrl,
+  resolveBybitNetwork,
   getAccountEquity,
   checkLiquidity,
   scanLiquidSymbols,
