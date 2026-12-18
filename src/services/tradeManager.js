@@ -1,4 +1,8 @@
 const config = require('../config');
+const {
+  CONFIG: liquidityConfig,
+  resolveBybitNetwork
+} = require('./liquidityGuard');
 
 function getMinimumTvScore() {
   // MIN_TV_SCORE is the native TradingView -1..1 rating threshold.
@@ -8,6 +12,23 @@ function getMinimumTvScore() {
 
 function getMinimumCustomScore() {
   return Number(config.MIN_CUSTOM_SCORE ?? 65);
+}
+
+function getMaxAllowedSpreadPct() {
+  const configured = Number(
+    config.MAX_ALLOWED_SPREAD_PCT ?? liquidityConfig?.maxAllowedSpreadPct ?? 0.12
+  );
+  return Number.isFinite(configured) && configured > 0 ? configured : 0.12;
+}
+
+function normalizeTradeSide(side = 'long') {
+  const s = String(side || 'long').trim().toLowerCase();
+  if (s === 'short' || s === 'sell') return 'short';
+  return 'long';
+}
+
+function toBybitSide(side = 'long') {
+  return normalizeTradeSide(side) === 'short' ? 'Sell' : 'Buy';
 }
 
 function shouldOpenTrade(signal, market) {
@@ -47,18 +68,22 @@ function shouldOpenTrade(signal, market) {
   }
 
   const volume24hUsd = Number(market?.volume24hUsd || 0);
-  const spreadPct = Number(market?.spreadPct ?? 0.02);
+  const spreadPct = Number(market?.spreadPct);
   const topOfBookDepthUsd = Number(market?.topOfBookDepthUsd || 0);
+  const maxSpreadPct = getMaxAllowedSpreadPct();
 
-  if (volume24hUsd <= 0) {
+  if (!Number.isFinite(volume24hUsd) || volume24hUsd <= 0) {
     return { open: false, reason: 'no volume' };
   }
 
-  if (spreadPct > 0.2) {
-    return { open: false, reason: 'spread too high' };
+  if (!Number.isFinite(spreadPct) || spreadPct < 0 || spreadPct > maxSpreadPct) {
+    return {
+      open: false,
+      reason: `spread ${Number.isFinite(spreadPct) ? spreadPct.toFixed(4) : 'N/A'}% exceeds max ${maxSpreadPct}%`
+    };
   }
 
-  if (topOfBookDepthUsd <= 0) {
+  if (!Number.isFinite(topOfBookDepthUsd) || topOfBookDepthUsd <= 0) {
     return { open: false, reason: 'depth too low' };
   }
 
@@ -92,31 +117,70 @@ function rankTradeCandidates(candidates = []) {
   });
 }
 
-function buildTradePlan(signal, market) {
-  const price = Number(signal?.price || 0);
-  const spreadPct = Number(market?.spreadPct ?? 0.02);
+function buildTradePlan(signal, market, sizing = null) {
+  const rawPrice = Number(signal?.price || market?.lastPrice || 0);
+  const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0;
+  const rawSpread = Number(market?.spreadPct);
+  const spreadPct = Number.isFinite(rawSpread) && rawSpread >= 0 ? rawSpread : 0;
+  const side = normalizeTradeSide(signal?.side || 'long');
+  const bybitSide = toBybitSide(side);
 
-  const stopLoss =
-    price * (Number(config.DEFAULT_SL_PERCENT || 1.5) / 100);
-  const takeProfit =
-    price * (Number(config.DEFAULT_TP_PERCENT || 3) / 100);
+  const rawSlPct = Number(config.DEFAULT_SL_PERCENT || 1.5);
+  const rawTpPct = Number(config.DEFAULT_TP_PERCENT || 3);
+  const slPercent = Number.isFinite(rawSlPct) && rawSlPct > 0 ? rawSlPct : 1.5;
+  const tpPercent = Number.isFinite(rawTpPct) && rawTpPct > 0 ? rawTpPct : 3;
+  const leverage = Math.max(1, Number(config.DEFAULT_LEVERAGE || 1));
+
+  // Compute actual SL/TP price levels (not dollar distances)
+  const stopLossPrice =
+    price > 0
+      ? side === 'short'
+        ? price * (1 + slPercent / 100)
+        : price * (1 - slPercent / 100)
+      : 0;
+
+  const takeProfitPrice =
+    price > 0
+      ? side === 'short'
+        ? price * (1 - tpPercent / 100)
+        : price * (1 + tpPercent / 100)
+      : 0;
+
+  const envInfo = resolveBybitNetwork(config);
+  const notionalSizeUsd = Number(sizing?.notionalSizeUsd || 0);
+  const estimatedQty =
+    Number(sizing?.estimatedQty || 0) ||
+    (price > 0 && notionalSizeUsd > 0 ? notionalSizeUsd / price : 0);
 
   return {
     symbol: signal.symbol,
-    side: 'long',
+    side,
+    bybitSide,
     price,
-    stopLoss: Number(stopLoss.toFixed(8)),
-    takeProfit: Number(takeProfit.toFixed(8)),
+    stopLoss: Number(stopLossPrice.toFixed(8)),
+    takeProfit: Number(takeProfitPrice.toFixed(8)),
+    stopLossDistance: Number(((price * slPercent) / 100).toFixed(8)),
+    takeProfitDistance: Number(((price * tpPercent) / 100).toFixed(8)),
+    slPercent,
+    tpPercent,
+    leverage,
+    notionalSizeUsd: notionalSizeUsd > 0 ? Number(notionalSizeUsd.toFixed(2)) : null,
+    qty: estimatedQty > 0 ? estimatedQty : null,
+    scaledDownForDepth: Boolean(sizing?.scaledDownForDepth),
     spreadPct,
     volume24hUsd: Number(market?.volume24hUsd || 0),
     topOfBookDepthUsd: Number(market?.topOfBookDepthUsd || 0),
     tvScore: Number(signal.tvScore),
-    customScore: Number(signal.customScore)
+    customScore: Number(signal.customScore),
+    network: envInfo.network,
+    orderBaseUrl: envInfo.baseUrl
   };
 }
 
 module.exports = {
   shouldOpenTrade,
   rankTradeCandidates,
-  buildTradePlan
+  buildTradePlan,
+  normalizeTradeSide,
+  toBybitSide
 };
