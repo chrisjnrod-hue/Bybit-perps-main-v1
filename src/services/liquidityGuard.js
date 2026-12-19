@@ -24,6 +24,15 @@ function getHttpTimeoutMs() {
   return Number.isFinite(configured) && configured >= 1000 ? configured : 10000;
 }
 
+function getAccountEquityCacheTtlMs() {
+  const configured = Number(
+    process.env.ACCOUNT_EQUITY_CACHE_TTL_MS ??
+      userConfig.ACCOUNT_EQUITY_CACHE_TTL_MS ??
+      3000
+  );
+  return Number.isFinite(configured) && configured >= 0 ? configured : 3000;
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = getHttpTimeoutMs()) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -147,8 +156,10 @@ const CONFIG = {
   scanIntervalMs: Number(userConfig.scanIntervalMs ?? 60000) // Auto-scan every 60 seconds when run directly
 };
 
-// Runtime state tracker
+// Runtime state tracker & short-TTL equity cache
 let currentOpenTrades = 0;
+const equityCache = new Map();
+const equityInFlight = new Map();
 
 function setCurrentOpenTrades(value) {
   currentOpenTrades = Number(value || 0);
@@ -162,6 +173,17 @@ function getActiveBaseUrl() {
   return resolveBybitBaseUrl(userConfig);
 }
 
+function getEquityCacheKey(baseUrl, accountType, apiKey) {
+  const keyTag = apiKey
+    ? crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12)
+    : 'fallback';
+  return `${baseUrl}:${accountType}:${keyTag}`;
+}
+
+function invalidateAccountEquityCache() {
+  equityCache.clear();
+}
+
 /**
  * Generates HMAC SHA256 signature for Bybit V5 Private Endpoints
  */
@@ -172,13 +194,17 @@ function signRequest(timestamp, apiKey, secret, queryString) {
 
 /**
  * 1. Fetches live total equity and USDT balances from Bybit Unified Account,
- * or falls back to configured fallbackEquityUsd when API keys are omitted.
+ * cached briefly (default 3s) with in-flight request deduplication.
+ * Falls back to configured fallbackEquityUsd when API keys are omitted.
  */
-async function getAccountEquity(accountType = CONFIG.accountType) {
+async function getAccountEquity(accountType = CONFIG.accountType, options = {}) {
   const apiKey = process.env.BYBIT_API_KEY || userConfig.BYBIT_API_KEY || CONFIG.apiKey;
   const apiSecret =
     process.env.BYBIT_API_SECRET || userConfig.BYBIT_API_SECRET || CONFIG.apiSecret;
   const baseUrl = getActiveBaseUrl();
+  const forceRefresh = options?.forceRefresh === true;
+  const ttlMs = getAccountEquityCacheTtlMs();
+  const cacheKey = getEquityCacheKey(baseUrl, accountType, apiKey && apiSecret ? apiKey : '');
 
   if (!apiKey || !apiSecret) {
     const fallbackEquity = Number(CONFIG.fallbackEquityUsd);
@@ -197,49 +223,81 @@ async function getAccountEquity(accountType = CONFIG.accountType) {
     );
   }
 
-  const timestamp = Date.now().toString();
-  const recvWindow = '5000';
-  const queryString = `accountType=${accountType}`;
-  const signature = signRequest(timestamp, apiKey, apiSecret, queryString);
-
-  const response = await fetchWithTimeout(
-    `${baseUrl}/v5/account/wallet-balance?${queryString}`,
-    {
-      method: 'GET',
-      headers: {
-        'X-BAPI-API-KEY': apiKey,
-        'X-BAPI-SIGN': signature,
-        'X-BAPI-TIMESTAMP': timestamp,
-        'X-BAPI-RECV-WINDOW': recvWindow,
-        'Content-Type': 'application/json'
-      }
+  if (!forceRefresh && ttlMs > 0) {
+    const cached = equityCache.get(cacheKey);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.value;
     }
-  );
-
-  if (!response.ok) {
-    throw new Error(`HTTP error fetching wallet balance: ${response.status}`);
   }
 
-  const data = await response.json();
-  if (data.retCode !== 0) {
-    throw new Error(`Bybit Balance API Error (${data.retCode}): ${data.retMsg}`);
+  if (!forceRefresh && equityInFlight.has(cacheKey)) {
+    return equityInFlight.get(cacheKey);
   }
 
-  const accountInfo = data.result?.list?.[0];
-  if (!accountInfo) {
-    throw new Error(`No wallet data found for accountType: ${accountType}`);
+  const fetchPromise = (async () => {
+    const timestamp = Date.now().toString();
+    const recvWindow = '5000';
+    const queryString = `accountType=${accountType}`;
+    const signature = signRequest(timestamp, apiKey, apiSecret, queryString);
+
+    const response = await fetchWithTimeout(
+      `${baseUrl}/v5/account/wallet-balance?${queryString}`,
+      {
+        method: 'GET',
+        headers: {
+          'X-BAPI-API-KEY': apiKey,
+          'X-BAPI-SIGN': signature,
+          'X-BAPI-TIMESTAMP': timestamp,
+          'X-BAPI-RECV-WINDOW': recvWindow,
+          'Content-Type': 'application/json'
+        }
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(`HTTP error fetching wallet balance: ${response.status}`);
+    }
+
+    const data = await response.json();
+    if (data.retCode !== 0) {
+      throw new Error(`Bybit Balance API Error (${data.retCode}): ${data.retMsg}`);
+    }
+
+    const accountInfo = data.result?.list?.[0];
+    if (!accountInfo) {
+      throw new Error(`No wallet data found for accountType: ${accountType}`);
+    }
+
+    const usdtCoin = accountInfo.coin?.find((c) => c.coin === 'USDT') || {};
+    const totalEquity = Number(accountInfo.totalEquity || usdtCoin.equity || 0);
+
+    const result = {
+      totalEquityUsd: totalEquity,
+      walletBalanceUsd: Number(usdtCoin.walletBalance || totalEquity),
+      availableBalanceUsd: Number(usdtCoin.availableToWithdraw || totalEquity),
+      source: 'bybit',
+      network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
+    };
+
+    if (ttlMs > 0 && Number.isFinite(result.totalEquityUsd) && result.totalEquityUsd > 0) {
+      equityCache.set(cacheKey, {
+        value: result,
+        expiresAt: Date.now() + ttlMs
+      });
+    }
+
+    return result;
+  })();
+
+  equityInFlight.set(cacheKey, fetchPromise);
+
+  try {
+    return await fetchPromise;
+  } finally {
+    if (equityInFlight.get(cacheKey) === fetchPromise) {
+      equityInFlight.delete(cacheKey);
+    }
   }
-
-  const usdtCoin = accountInfo.coin?.find((c) => c.coin === 'USDT') || {};
-  const totalEquity = Number(accountInfo.totalEquity || usdtCoin.equity || 0);
-
-  return {
-    totalEquityUsd: totalEquity,
-    walletBalanceUsd: Number(usdtCoin.walletBalance || totalEquity),
-    availableBalanceUsd: Number(usdtCoin.availableToWithdraw || totalEquity),
-    source: 'bybit',
-    network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
-  };
 }
 
 /**
@@ -437,7 +495,7 @@ async function analyzeOrderBook(
 }
 
 /**
- * 5. Core Pre-Trade Evaluator: Combines Equity Scaling + 50-Level Depth Guards
+ * 5. Core Pre-Trade Evaluator: Parallelizes Equity Scaling + 50-Level Depth Guards
  */
 async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
   const activeOpenTrades =
@@ -460,8 +518,14 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
       : 'Buy';
 
   try {
-    // Step 1: Fetch equity (live or fallback) and compute risk-adjusted target size
-    const { totalEquityUsd, network } = await getAccountEquity();
+    // Run cached/deduplicated equity lookup and 50-level order-book fetch in parallel
+    const [{ totalEquityUsd, network }, book] = await Promise.all([
+      getAccountEquity(CONFIG.accountType, {
+        forceRefresh: options.forceRefreshEquity === true
+      }),
+      analyzeOrderBook(symbol, normalizedSide)
+    ]);
+
     if (!Number.isFinite(totalEquityUsd) || totalEquityUsd <= 0) {
       return {
         execute: false,
@@ -472,9 +536,6 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
 
     const riskAmountUsd = totalEquityUsd * CONFIG.riskPercentage;
     const rawPositionNotional = riskAmountUsd / CONFIG.stopLossPercentage;
-
-    // Step 2: Inspect 50-level order book depth on the execution side
-    const book = await analyzeOrderBook(symbol, normalizedSide);
 
     // Guard A: Spread Check
     if (!Number.isFinite(book.spreadPct) || book.spreadPct < 0 || book.spreadPct > CONFIG.maxAllowedSpreadPct) {
@@ -534,6 +595,7 @@ module.exports = {
   resolveBybitBaseUrl,
   resolveBybitNetwork,
   getAccountEquity,
+  invalidateAccountEquityCache,
   checkLiquidity,
   scanLiquidSymbols,
   analyzeOrderBook,
