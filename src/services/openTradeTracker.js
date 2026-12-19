@@ -10,7 +10,8 @@ const {
 const { evaluateTrailingStop } = require('./trailingStopEngine');
 const {
   evaluateAndSizeTrade,
-  resolveBybitNetwork
+  resolveBybitNetwork,
+  invalidateAccountEquityCache
 } = require('./liquidityGuard');
 
 const RECV_WINDOW = '5000';
@@ -20,8 +21,15 @@ const DB_SAVE_MAX_ATTEMPTS = 3;
 
 const instrumentMetaCache = new Map();
 const hedgeModeCache = new Map(); // key: baseUrl -> boolean
+const leverageCache = new Map(); // key: `${baseUrl}:${symbol}` -> confirmed leverage number
 const lastReconcileAtBySymbol = new Map();
 const inFlightEntries = new Set();
+
+function safeInvalidateEquityCache() {
+  if (typeof invalidateAccountEquityCache === 'function') {
+    invalidateAccountEquityCache();
+  }
+}
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -403,7 +411,15 @@ async function fetchFillDetails(symbol, bybitSide, fallbackPrice) {
 }
 
 async function ensureLeverage(symbol, leverage) {
-  const lev = String(Math.max(1, Number(leverage || config.DEFAULT_LEVERAGE || 1)));
+  const env = getExecutionEnv();
+  const levNum = Math.max(1, Number(leverage || config.DEFAULT_LEVERAGE || 1));
+  const lev = String(levNum);
+  const cacheKey = `${env.baseUrl}:${symbol}`;
+
+  if (leverageCache.get(cacheKey) === levNum) {
+    return { confirmed: true, cached: true };
+  }
+
   try {
     const res = await bybitPrivateRequest('POST', '/v5/position/set-leverage', {
       category: 'linear',
@@ -412,15 +428,20 @@ async function ensureLeverage(symbol, leverage) {
       sellLeverage: lev
     });
 
-    if (res.retCode !== 0 && res.retCode !== 110043) {
-      console.warn(
-        `[openTradeTracker] set-leverage warning for ${symbol} (${res.network}): ${res.retCode} ${res.retMsg}`
-      );
+    if (res.retCode === 0 || res.retCode === 110043) {
+      leverageCache.set(cacheKey, levNum);
+      return { confirmed: true, cached: false };
     }
+
+    console.warn(
+      `[openTradeTracker] set-leverage warning for ${symbol} (${res.network}): ${res.retCode} ${res.retMsg}`
+    );
+    return { confirmed: false, cached: false };
   } catch (error) {
     console.warn(
       `[openTradeTracker] set-leverage failed for ${symbol}: ${error.message}`
     );
+    return { confirmed: false, cached: false };
   }
 }
 
@@ -437,16 +458,20 @@ async function placeBybitMarketEntry(symbol, plan) {
     return null;
   }
 
-  const sizing =
-    plan.notionalSizeUsd && Number(plan.notionalSizeUsd) > 0
-      ? {
-          execute: true,
-          notionalSizeUsd: Number(plan.notionalSizeUsd),
-          referencePrice: 0
-        }
-      : await evaluateAndSizeTrade(symbol, bybitSide, {
-          currentOpenTrades: openCount
-        });
+  const targetLeverage = Math.max(
+    1,
+    Number(plan.leverage || config.DEFAULT_LEVERAGE || 1)
+  );
+  const requestedNotional = Number(plan.notionalSizeUsd || 0);
+
+  // Parallelize 50-level depth/equity sizing, instrument metadata, and uncached leverage setup
+  const [sizing, meta] = await Promise.all([
+    evaluateAndSizeTrade(symbol, bybitSide, {
+      currentOpenTrades: openCount
+    }),
+    getInstrumentMeta(symbol),
+    ensureLeverage(symbol, targetLeverage)
+  ]);
 
   if (!sizing.execute) {
     console.warn(
@@ -456,18 +481,30 @@ async function placeBybitMarketEntry(symbol, plan) {
     return null;
   }
 
-  const meta = await getInstrumentMeta(symbol);
-  const liveVenuePrice = await fetchExecutionPrice(symbol).catch(() => 0);
+  const effectiveNotional =
+    requestedNotional > 0
+      ? Math.min(requestedNotional, Number(sizing.notionalSizeUsd))
+      : Number(sizing.notionalSizeUsd);
+
+  if (!Number.isFinite(effectiveNotional) || effectiveNotional <= 0) {
+    console.warn(
+      `[openTradeTracker] Invalid notional size (${effectiveNotional}) for ${symbol}`
+    );
+    return null;
+  }
+
+  const orderBookRefPrice = Number(sizing.referencePrice || 0);
   const referencePrice =
-    Number(sizing.referencePrice || 0) ||
-    (liveVenuePrice > 0 ? liveVenuePrice : 0) ||
-    Number(plan.price || 0);
+    orderBookRefPrice > 0
+      ? orderBookRefPrice
+      : (await fetchExecutionPrice(symbol).catch(() => 0)) ||
+        Number(plan.price || 0);
 
   if (!(referencePrice > 0)) {
     throw new Error(`Invalid reference price for ${symbol}`);
   }
 
-  let rawQty = Number(sizing.notionalSizeUsd) / referencePrice;
+  let rawQty = effectiveNotional / referencePrice;
   if (meta.maxMktOrderQty > 0 && rawQty > meta.maxMktOrderQty) {
     rawQty = meta.maxMktOrderQty;
   }
@@ -539,8 +576,6 @@ async function placeBybitMarketEntry(symbol, plan) {
     );
   }
 
-  await ensureLeverage(symbol, plan.leverage || config.DEFAULT_LEVERAGE || 1);
-
   const positionIdx = resolvePositionIdx(bybitSide, env.baseUrl);
   const orderBody = {
     category: 'linear',
@@ -579,6 +614,8 @@ async function placeBybitMarketEntry(symbol, plan) {
       `Bybit ${env.network} entry order failed (${res.retCode}): ${res.retMsg}`
     );
   }
+
+  safeInvalidateEquityCache();
 
   const fill = await fetchFillDetails(symbol, bybitSide, referencePrice);
   const filledQty = fill.size || qtyNum;
@@ -675,6 +712,8 @@ async function closeBybitPosition(symbol, side, reason) {
       `Bybit ${env.network} close order failed (${res.retCode}): ${res.retMsg}`
     );
   }
+
+  safeInvalidateEquityCache();
 
   console.log(
     `[openTradeTracker] Closed ${env.network} position ${qty} ${symbol} reason=${reason} orderId=${res.result?.orderId || 'n/a'}`
