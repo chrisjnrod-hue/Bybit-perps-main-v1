@@ -2,15 +2,16 @@ const config = require('../config');
 
 const ratingCache = new Map();
 const unavailableCache = new Map();
+const inFlightBySymbol = new Map();
 let lastRequestAt = 0;
 let queueTail = Promise.resolve();
 let blockedUntil = 0;
 
 const UNAVAILABLE_CACHE_MS = Math.max(
-  5000,
-  Number(config.TRADINGVIEW_UNAVAILABLE_CACHE_MS || 20000)
+  1000,
+  Number(config.TRADINGVIEW_UNAVAILABLE_CACHE_MS || 5000)
 );
-const BATCH_CHUNK_SIZE = 10;
+const BATCH_CHUNK_SIZE = 8;
 
 function labelForScore(score) {
   if (score >= 0.5) return 'Strong Buy';
@@ -148,8 +149,8 @@ async function postScannerTickers(tickers, intervalSuffix) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Origin': 'https://www.tradingview.com',
-          'Referer': 'https://www.tradingview.com/',
+          Origin: 'https://www.tradingview.com',
+          Referer: 'https://www.tradingview.com/',
           'User-Agent':
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
         },
@@ -200,6 +201,52 @@ function extractScoreFromRows(rows, tickers) {
   return null;
 }
 
+function getCachedRating(cleanSymbol, now, cacheMs) {
+  const cached = ratingCache.get(cleanSymbol);
+  if (cached && now - cached.timestamp < cacheMs) {
+    return cached.rating;
+  }
+
+  return null;
+}
+
+async function fetchSingleSymbolRating(cleanSymbol, intervalSuffix) {
+  const tickers = buildTickerCandidates(cleanSymbol);
+
+  try {
+    let rows = await postScannerTickers(tickers, intervalSuffix);
+    let score = extractScoreFromRows(rows, tickers);
+
+    if (score === null && Date.now() >= blockedUntil) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      rows = await postScannerTickers(tickers, intervalSuffix);
+      score = extractScoreFromRows(rows, tickers);
+    }
+
+    if (score === null) {
+      unavailableCache.set(cleanSymbol, Date.now());
+      console.warn(
+        `[tradingviewRating] No Recommend.All data returned for ${tickers.join(', ')}`
+      );
+      return unavailableResult();
+    }
+
+    const rating = formatRating(score);
+    ratingCache.set(cleanSymbol, {
+      timestamp: Date.now(),
+      rating
+    });
+    unavailableCache.delete(cleanSymbol);
+    return rating;
+  } catch (error) {
+    console.error(
+      `[tradingviewRating] Scanner request failed for ${cleanSymbol}:`,
+      error.message
+    );
+    return unavailableResult();
+  }
+}
+
 async function getTradingViewRatingsBatch(symbols = []) {
   if (!isEnabled(config.TRADINGVIEW_RATING_ENABLED)) {
     return new Map();
@@ -217,6 +264,7 @@ async function getTradingViewRatingsBatch(symbols = []) {
   }
 
   const toFetch = [];
+  const waitingPromises = [];
   const uniqueSymbols = [
     ...new Set(
       (symbols || [])
@@ -226,9 +274,19 @@ async function getTradingViewRatingsBatch(symbols = []) {
   ];
 
   for (const cleanSymbol of uniqueSymbols) {
-    const cached = ratingCache.get(cleanSymbol);
-    if (cached && now - cached.timestamp < cacheMs) {
-      results.set(cleanSymbol, cached.rating);
+    const cached = getCachedRating(cleanSymbol, now, cacheMs);
+    if (cached) {
+      results.set(cleanSymbol, cached);
+      continue;
+    }
+
+    const inFlight = inFlightBySymbol.get(cleanSymbol);
+    if (inFlight) {
+      waitingPromises.push(
+        inFlight.then((rating) => {
+          results.set(cleanSymbol, rating);
+        })
+      );
       continue;
     }
 
@@ -239,10 +297,6 @@ async function getTradingViewRatingsBatch(symbols = []) {
     }
 
     toFetch.push(cleanSymbol);
-  }
-
-  if (toFetch.length === 0) {
-    return results;
   }
 
   const intervalSuffix = mapIntervalSuffix(
@@ -266,9 +320,27 @@ async function getTradingViewRatingsBatch(symbols = []) {
       }
     }
 
+    const resolvers = new Map();
+    for (const sym of chunkSymbols) {
+      const promise = new Promise((resolve) => {
+        resolvers.set(sym, resolve);
+      });
+      inFlightBySymbol.set(sym, promise);
+    }
+
+    const finishSymbol = (sym, rating) => {
+      inFlightBySymbol.delete(sym);
+      results.set(sym, rating);
+      const resolve = resolvers.get(sym);
+      if (resolve) {
+        resolve(rating);
+      }
+    };
+
     try {
       const rows = await postScannerTickers([...allTickers], intervalSuffix);
       const fetchedAt = Date.now();
+      const missedSymbols = [];
 
       for (const sym of chunkSymbols) {
         const score = extractScoreFromRows(rows, candidatesBySymbol.get(sym));
@@ -276,10 +348,28 @@ async function getTradingViewRatingsBatch(symbols = []) {
           const rating = formatRating(score);
           ratingCache.set(sym, { timestamp: fetchedAt, rating });
           unavailableCache.delete(sym);
-          results.set(sym, rating);
+          finishSymbol(sym, rating);
         } else {
-          unavailableCache.set(sym, fetchedAt);
-          results.set(sym, unavailableResult());
+          missedSymbols.push(sym);
+        }
+      }
+
+      if (missedSymbols.length > 0 && Date.now() >= blockedUntil) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+
+        const retryResults = await Promise.all(
+          missedSymbols.map(async (sym) => [
+            sym,
+            await fetchSingleSymbolRating(sym, intervalSuffix)
+          ])
+        );
+
+        for (const [sym, rating] of retryResults) {
+          finishSymbol(sym, rating);
+        }
+      } else {
+        for (const sym of missedSymbols) {
+          finishSymbol(sym, unavailableResult());
         }
       }
     } catch (error) {
@@ -287,7 +377,15 @@ async function getTradingViewRatingsBatch(symbols = []) {
         `[tradingviewRating] Batch scanner request failed:`,
         error.message
       );
+
+      for (const sym of chunkSymbols) {
+        finishSymbol(sym, unavailableResult());
+      }
     }
+  }
+
+  if (waitingPromises.length > 0) {
+    await Promise.all(waitingPromises);
   }
 
   return results;
@@ -309,10 +407,15 @@ async function getTradingViewRating(symbol) {
     0,
     Number(config.TRADINGVIEW_RATING_CACHE_MS || 60000)
   );
-  const cached = ratingCache.get(cleanSymbol);
+  const cached = getCachedRating(cleanSymbol, now, cacheMs);
 
-  if (cached && now - cached.timestamp < cacheMs) {
-    return cached.rating;
+  if (cached) {
+    return cached;
+  }
+
+  const inFlight = inFlightBySymbol.get(cleanSymbol);
+  if (inFlight) {
+    return inFlight;
   }
 
   const negCachedAt = unavailableCache.get(cleanSymbol) || 0;
@@ -327,37 +430,15 @@ async function getTradingViewRating(symbol) {
   const intervalSuffix = mapIntervalSuffix(
     config.TRADINGVIEW_RATING_INTERVAL || '1D'
   );
-  const tickers = buildTickerCandidates(cleanSymbol);
 
-  try {
-    const rows = await postScannerTickers(tickers, intervalSuffix);
-    const score = extractScoreFromRows(rows, tickers);
-
-    if (score === null) {
-      unavailableCache.set(cleanSymbol, Date.now());
-      console.warn(
-        `[tradingviewRating] No Recommend.All data returned for ${tickers.join(', ')}`
-      );
-      return unavailableResult();
+  const promise = fetchSingleSymbolRating(cleanSymbol, intervalSuffix).finally(
+    () => {
+      inFlightBySymbol.delete(cleanSymbol);
     }
+  );
+  inFlightBySymbol.set(cleanSymbol, promise);
 
-    const rating = formatRating(score);
-
-    ratingCache.set(cleanSymbol, {
-      timestamp: Date.now(),
-      rating
-    });
-    unavailableCache.delete(cleanSymbol);
-
-    return rating;
-  } catch (error) {
-    console.error(
-      `[tradingviewRating] Scanner request failed for ${cleanSymbol}:`,
-      error.message
-    );
-
-    return unavailableResult();
-  }
+  return promise;
 }
 
 module.exports = {
