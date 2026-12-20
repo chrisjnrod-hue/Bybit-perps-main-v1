@@ -82,6 +82,10 @@ const BOUNDARY_SETTLE_BUFFER_MS = Math.max(
   500,
   Number(config.BOUNDARY_SETTLE_BUFFER_MS ?? 1500)
 );
+const MTF_5M_SETTLE_BUFFER_MS = Math.max(
+  500,
+  Number(config.MTF_5M_SETTLE_BUFFER_MS ?? 1200)
+);
 const DAILY_OPEN_SETTLE_BUFFER_MS = Math.max(
   1000,
   Number(config.DAILY_OPEN_SETTLE_BUFFER_MS ?? 2000)
@@ -89,6 +93,18 @@ const DAILY_OPEN_SETTLE_BUFFER_MS = Math.max(
 const DAILY_OPEN_RETRY_DELAY_MS = Math.max(
   500,
   Number(config.DAILY_OPEN_RETRY_DELAY_MS ?? 2500)
+);
+const DAILY_OPEN_HANDOFF_MS = Math.max(
+  3000,
+  Number(config.DAILY_OPEN_HANDOFF_MS ?? 15000)
+);
+const DAILY_DB_WRITE_INTERVAL_MS = Math.max(
+  1000,
+  Number(config.DAILY_DB_WRITE_INTERVAL_MS ?? 5000)
+);
+const LIVE_MTF_FRESH_GRACE_MS = Math.max(
+  0,
+  Number(config.LIVE_MTF_FRESH_GRACE_MS ?? 1200)
 );
 const TV_PREWARM_WAIT_MS = Math.max(
   500,
@@ -121,12 +137,16 @@ let seedingHistory = false;
 let batchScanRunning = false;
 let boundaryScanRunning = false;
 let dailyOpenScanRunning = false;
+let mtf5mScanRunning = false;
 let cleanupRunning = false;
 let tradeSyncRunning = false;
 let tradeFlushRunning = false;
 let tradeFlushPending = false;
 let lastCleanupAt = 0;
 let lastDailyOpenBoundaryAt = 0;
+let lastScheduledBoundarySlotMs = 0;
+let lastScheduledDailyOpenSlotMs = 0;
+let lastScheduledMtf5mSlotMs = 0;
 let tradeQueueTimer = null;
 let liveRootQueueTimer = null;
 let klineArrivalSeq = 0;
@@ -142,9 +162,12 @@ const pendingLiveRoots = new Map();
 const activeRoots = new Map();
 const evaluatingSymbols = new Set();
 const recheckAfterEvalSymbols = new Set();
+const recheckOptionsBySymbol = new Map();
 const pendingDiscoveredRootBySymbol = new Map();
 const lastKlineOpenTimeByKey = new Map();
 const lastKlineOpenSeqBySymbol = new Map();
+const lastSeenCandleByKey = new Map();
+const lastDailyDbWriteAtBySymbol = new Map();
 const mtfRefreshCooldownByKey = new Map();
 const dailyRefreshCooldownBySymbol = new Map();
 
@@ -219,6 +242,18 @@ function isDailyOpenScanEnabled() {
   }
 
   const raw = String(config.ENABLE_DAILY_OPEN_SCAN ?? 'true')
+    .trim()
+    .toLowerCase();
+
+  return raw !== 'false' && raw !== '0';
+}
+
+function isMtf5mScanEnabled() {
+  if (typeof config.ENABLE_MTF_5M_SCAN === 'boolean') {
+    return config.ENABLE_MTF_5M_SCAN;
+  }
+
+  const raw = String(config.ENABLE_MTF_5M_SCAN ?? 'true')
     .trim()
     .toLowerCase();
 
@@ -551,7 +586,11 @@ async function ensureFreshDailyCandles(
   return dailyCandles;
 }
 
-async function ensureFreshMtfCandles(symbol, mtfCandles) {
+async function ensureFreshMtfCandles(
+  symbol,
+  mtfCandles,
+  { skipFreshBucketGraceMs = 0, maxAttempts = 1 } = {}
+) {
   const nowMs = Date.now();
   const refreshed = { ...mtfCandles };
   const staleTimeframes = [];
@@ -570,8 +609,14 @@ async function ensureFreshMtfCandles(symbol, mtfCandles) {
         : 0;
 
     const missingHistory = !Array.isArray(candles) || candles.length < 27;
+    const inFreshBucketGrace =
+      skipFreshBucketGraceMs > 0 &&
+      nowMs - currentBucketOpen < skipFreshBucketGraceMs;
 
-    if (missingHistory || latestOpen < currentBucketOpen) {
+    if (
+      missingHistory ||
+      (latestOpen < currentBucketOpen && !inFreshBucketGrace)
+    ) {
       const cooldownKey = `${symbol}:${timeframe}`;
       const nextAllowedAt = mtfRefreshCooldownByKey.get(cooldownKey) || 0;
 
@@ -601,7 +646,8 @@ async function ensureFreshMtfCandles(symbol, mtfCandles) {
             symbol,
             timeframe,
             limit,
-            1
+            maxAttempts,
+            { requireNonEmpty: maxAttempts > 1 }
           );
 
           if (Array.isArray(fresh) && fresh.length > 0) {
@@ -1114,7 +1160,13 @@ async function flushLiveRootSummaryQueue() {
 
 async function evaluateSymbol(
   symbol,
-  { sendAlerts = true, discoveredRoot = null, prewarmedTvRating = null } = {}
+  {
+    sendAlerts = true,
+    discoveredRoot = null,
+    prewarmedTvRating = null,
+    skipFreshBucketGraceMs = 0,
+    mtfMaxAttempts = 1
+  } = {}
 ) {
   if (evaluatingSymbols.has(symbol)) {
     if (sendAlerts && startupReady) {
@@ -1127,6 +1179,15 @@ async function evaluateSymbol(
           )
         );
       }
+
+      const prevOpts = recheckOptionsBySymbol.get(symbol);
+      recheckOptionsBySymbol.set(symbol, {
+        skipFreshBucketGraceMs:
+          prevOpts !== undefined
+            ? Math.min(prevOpts.skipFreshBucketGraceMs, skipFreshBucketGraceMs)
+            : skipFreshBucketGraceMs,
+        mtfMaxAttempts: Math.max(prevOpts?.mtfMaxAttempts || 1, mtfMaxAttempts)
+      });
 
       recheckAfterEvalSymbols.add(symbol);
     }
@@ -1220,7 +1281,8 @@ async function evaluateSymbol(
 
     const mtfCandles = await ensureFreshMtfCandles(
       symbol,
-      await getMtfCandlesParallel(symbol)
+      await getMtfCandlesParallel(symbol),
+      { skipFreshBucketGraceMs, maxAttempts: mtfMaxAttempts }
     );
 
     const evalMarketData = await getMarketDataSafe(symbol, {
@@ -1333,16 +1395,21 @@ async function evaluateSymbol(
       const pendingDiscoveredRoot =
         pendingDiscoveredRootBySymbol.get(symbol) || null;
       pendingDiscoveredRootBySymbol.delete(symbol);
+      const recheckOpts = recheckOptionsBySymbol.get(symbol) || {};
+      recheckOptionsBySymbol.delete(symbol);
 
       scheduleSymbolEvaluation(symbol, {
         immediate: true,
-        discoveredRoot: pendingDiscoveredRoot
+        delayOverrideMs: 0,
+        discoveredRoot: pendingDiscoveredRoot,
+        skipFreshBucketGraceMs: recheckOpts.skipFreshBucketGraceMs ?? 0,
+        mtfMaxAttempts: recheckOpts.mtfMaxAttempts ?? 1
       });
     }
   }
 }
 
-function normalizeWsCandles(msg) {
+function normalizeWsCandlesWithMeta(msg) {
   const rawList = Array.isArray(msg?.data)
     ? msg.data
     : msg?.data
@@ -1352,19 +1419,28 @@ function normalizeWsCandles(msg) {
   return rawList
     .filter(Boolean)
     .map((candle) => ({
-      open_time: Number(
-        candle.start || candle.t || candle.open_time || 0
-      ),
-      open: Number(candle.open || candle.o || 0),
-      high: Number(candle.high || candle.h || 0),
-      low: Number(candle.low || candle.l || 0),
-      close: Number(candle.close || candle.c || 0),
-      volume: Number(candle.volume || candle.v || 0)
+      candle: {
+        open_time: Number(
+          candle.start || candle.t || candle.open_time || 0
+        ),
+        open: Number(candle.open || candle.o || 0),
+        high: Number(candle.high || candle.h || 0),
+        low: Number(candle.low || candle.l || 0),
+        close: Number(candle.close || candle.c || 0),
+        volume: Number(candle.volume || candle.v || 0)
+      },
+      confirmed:
+        candle.confirm === true ||
+        String(candle.confirm || '').toLowerCase() === 'true'
     }))
     .filter(
-      (candle) => Number.isFinite(candle.open_time) && candle.open_time > 0
+      ({ candle }) => Number.isFinite(candle.open_time) && candle.open_time > 0
     )
-    .sort((a, b) => a.open_time - b.open_time);
+    .sort((a, b) => a.candle.open_time - b.candle.open_time);
+}
+
+function normalizeWsCandles(msg) {
+  return normalizeWsCandlesWithMeta(msg).map((entry) => entry.candle);
 }
 
 function normalizeWsCandle(msg) {
@@ -1392,23 +1468,31 @@ async function handleKline(msg) {
     return;
   }
 
-  const candles = normalizeWsCandles(msg);
+  const parsedEntries = normalizeWsCandlesWithMeta(msg);
 
-  if (candles.length === 0) {
+  if (parsedEntries.length === 0) {
     return;
   }
 
+  const candles = parsedEntries.map((entry) => entry.candle);
+  const hasConfirmedCandle = parsedEntries.some((entry) => entry.confirmed);
+
   const bufferKey = `${details.symbol}:${details.timeframe}`;
+  const isDailyTf = details.timeframe === 'D';
+  const isActiveRoot = activeRoots.has(details.symbol);
+  const previousSeenEntry = lastSeenCandleByKey.get(bufferKey) || null;
   let hasNewCandleOpen = false;
   let latestOpenTime = 0;
 
   mtfRefreshCooldownByKey.delete(bufferKey);
 
-  if (details.timeframe === 'D') {
+  if (isDailyTf) {
     dailyRefreshCooldownBySymbol.delete(details.symbol);
   }
 
-  for (const candle of candles) {
+  for (const entry of parsedEntries) {
+    const { candle, confirmed } = entry;
+
     if (candle.open_time > latestOpenTime) {
       latestOpenTime = candle.open_time;
     }
@@ -1420,6 +1504,17 @@ async function handleKline(msg) {
       const seqMap = lastKlineOpenSeqBySymbol.get(details.symbol) || {};
       seqMap[details.timeframe] = ++klineArrivalSeq;
       lastKlineOpenSeqBySymbol.set(details.symbol, seqMap);
+    }
+
+    const prevSeen = lastSeenCandleByKey.get(bufferKey);
+    if (!prevSeen || candle.open_time >= prevSeen.candle.open_time) {
+      lastSeenCandleByKey.set(bufferKey, {
+        candle,
+        confirmed:
+          prevSeen && prevSeen.candle.open_time === candle.open_time
+            ? prevSeen.confirmed || confirmed
+            : confirmed
+      });
     }
 
     if (seedingHistory) {
@@ -1438,7 +1533,7 @@ async function handleKline(msg) {
     }
   }
 
-  if (details.timeframe === 'D' && hasNewCandleOpen) {
+  if (isDailyTf && hasNewCandleOpen) {
     const existingActive = activeRoots.get(details.symbol);
     if (
       existingActive &&
@@ -1452,34 +1547,94 @@ async function handleKline(msg) {
     return;
   }
 
-  try {
-    if (candles.length === 1) {
-      await saveKline(details.symbol, details.timeframe, candles[0]);
-    } else {
-      await saveKlines(details.symbol, details.timeframe, candles);
-    }
+  const nowMs = Date.now();
+  const isNewDailyOpen = isDailyTf && hasNewCandleOpen;
+  const lastDailyWriteAt = lastDailyDbWriteAtBySymbol.get(details.symbol) || 0;
+  const shouldWriteDailyIntrabar =
+    isDailyTf && nowMs - lastDailyWriteAt >= DAILY_DB_WRITE_INTERVAL_MS;
+  const shouldPersistKline =
+    hasNewCandleOpen ||
+    hasConfirmedCandle ||
+    candles.length > 1 ||
+    shouldWriteDailyIntrabar;
 
-    if (
-      hasNewCandleOpen ||
-      details.timeframe === 'D' ||
-      activeRoots.has(details.symbol)
-    ) {
+  if (!shouldPersistKline) {
+    if (isActiveRoot) {
       marketDataCache.delete(details.symbol);
     }
-
-    const isNewDailyOpen = details.timeframe === 'D' && hasNewCandleOpen;
-
-    scheduleSymbolEvaluation(details.symbol, {
-      immediate: hasNewCandleOpen || details.timeframe === 'D',
-      ...(isNewDailyOpen ? { delayOverrideMs: 0 } : {})
-    });
 
     const syncIntraday =
       config.SYNC_TRADES_ON_INTRADAY_KLINE === true ||
       String(config.SYNC_TRADES_ON_INTRADAY_KLINE || '')
         .toLowerCase() === 'true';
 
-    if (details.timeframe === 'D' || syncIntraday) {
+    if (syncIntraday) {
+      void syncOpenTradesFromMarket();
+    }
+
+    return;
+  }
+
+  try {
+    let candlesToSave = candles;
+
+    if (
+      !isDailyTf &&
+      isActiveRoot &&
+      hasNewCandleOpen &&
+      previousSeenEntry &&
+      !previousSeenEntry.confirmed &&
+      previousSeenEntry.candle.open_time < candles[0].open_time
+    ) {
+      candlesToSave = [previousSeenEntry.candle, ...candles];
+    }
+
+    if (candlesToSave.length === 1) {
+      await saveKline(details.symbol, details.timeframe, candlesToSave[0]);
+    } else {
+      await saveKlines(details.symbol, details.timeframe, candlesToSave);
+    }
+
+    if (isDailyTf) {
+      lastDailyDbWriteAtBySymbol.set(details.symbol, nowMs);
+    }
+
+    if (hasNewCandleOpen || isDailyTf || isActiveRoot) {
+      marketDataCache.delete(details.symbol);
+    }
+
+    if (isNewDailyOpen) {
+      const inDailyOpenHandoff =
+        isDailyOpenScanEnabled() &&
+        nowMs - getCurrentDailyOpenTime(nowMs) < DAILY_OPEN_HANDOFF_MS;
+
+      if (!inDailyOpenHandoff) {
+        scheduleSymbolEvaluation(details.symbol, {
+          immediate: true,
+          delayOverrideMs: 0
+        });
+      }
+    } else if (!isDailyTf) {
+      if (hasNewCandleOpen && isActiveRoot) {
+        scheduleSymbolEvaluation(details.symbol, {
+          immediate: true,
+          delayOverrideMs: 0,
+          skipFreshBucketGraceMs: LIVE_MTF_FRESH_GRACE_MS
+        });
+      }
+    } else if (!isBoundaryScanEnabled()) {
+      scheduleSymbolEvaluation(details.symbol, {
+        immediate: false,
+        delayOverrideMs: NON_ROOT_MARKET_DEBOUNCE_MS
+      });
+    }
+
+    const syncIntraday =
+      config.SYNC_TRADES_ON_INTRADAY_KLINE === true ||
+      String(config.SYNC_TRADES_ON_INTRADAY_KLINE || '')
+        .toLowerCase() === 'true';
+
+    if (isDailyTf || syncIntraday) {
       void syncOpenTradesFromMarket();
     }
   } catch (error) {
@@ -1492,27 +1647,16 @@ async function handleKline(msg) {
 
 function scheduleSymbolEvaluation(
   symbol,
-  { immediate = false, delayOverrideMs = null, discoveredRoot = null } = {}
+  {
+    immediate = false,
+    delayOverrideMs = null,
+    discoveredRoot = null,
+    skipFreshBucketGraceMs = 0,
+    mtfMaxAttempts = 1
+  } = {}
 ) {
   if (!symbol) {
     return;
-  }
-
-  const existing = pendingEvaluations.get(symbol);
-  const mergedDiscoveredRoot = mergeDiscoveredRoots(
-    existing?.discoveredRoot || null,
-    discoveredRoot
-  );
-
-  if (existing) {
-    existing.discoveredRoot = mergedDiscoveredRoot;
-
-    if (!immediate || existing.immediate) {
-      return;
-    }
-
-    clearTimeout(existing.timer);
-    pendingEvaluations.delete(symbol);
   }
 
   const delayMs =
@@ -1522,20 +1666,55 @@ function scheduleSymbolEvaluation(
         ? IMMEDIATE_EVALUATION_DEBOUNCE_MS
         : EVALUATION_DEBOUNCE_MS;
 
+  const existing = pendingEvaluations.get(symbol);
+  const mergedDiscoveredRoot = mergeDiscoveredRoots(
+    existing?.discoveredRoot || null,
+    discoveredRoot
+  );
+
+  if (existing) {
+    existing.discoveredRoot = mergedDiscoveredRoot;
+    existing.skipFreshBucketGraceMs = Math.min(
+      existing.skipFreshBucketGraceMs ?? skipFreshBucketGraceMs,
+      skipFreshBucketGraceMs
+    );
+    existing.mtfMaxAttempts = Math.max(
+      existing.mtfMaxAttempts || 1,
+      mtfMaxAttempts
+    );
+
+    const shouldPreempt =
+      (immediate && !existing.immediate) ||
+      (delayMs === 0 && (existing.delayMs ?? delayMs) > 0);
+
+    if (!shouldPreempt) {
+      return;
+    }
+
+    clearTimeout(existing.timer);
+    pendingEvaluations.delete(symbol);
+  }
+
   const timer = setTimeout(() => {
     const entry = pendingEvaluations.get(symbol);
     pendingEvaluations.delete(symbol);
-    void processSymbol(symbol, entry?.discoveredRoot || null);
+    void processSymbol(symbol, entry?.discoveredRoot || null, {
+      skipFreshBucketGraceMs: entry?.skipFreshBucketGraceMs ?? 0,
+      mtfMaxAttempts: entry?.mtfMaxAttempts ?? 1
+    });
   }, delayMs);
 
   pendingEvaluations.set(symbol, {
     timer,
     immediate,
-    discoveredRoot: mergedDiscoveredRoot
+    delayMs,
+    discoveredRoot: mergedDiscoveredRoot,
+    skipFreshBucketGraceMs,
+    mtfMaxAttempts
   });
 }
 
-async function processSymbol(symbol, discoveredRoot = null) {
+async function processSymbol(symbol, discoveredRoot = null, options = {}) {
   if (!startupReady) {
     deferredSymbols.set(
       symbol,
@@ -1548,10 +1727,11 @@ async function processSymbol(symbol, discoveredRoot = null) {
   }
 
   try {
-    await evaluateSymbol(
-      symbol,
-      discoveredRoot ? { discoveredRoot } : undefined
-    );
+    await evaluateSymbol(symbol, {
+      ...(discoveredRoot ? { discoveredRoot } : {}),
+      skipFreshBucketGraceMs: options.skipFreshBucketGraceMs ?? 0,
+      mtfMaxAttempts: options.mtfMaxAttempts ?? 1
+    });
   } catch (error) {
     console.error(
       `Signal evaluation failed for ${symbol}:`,
@@ -1567,8 +1747,7 @@ function handleMarketUpdate(symbol) {
 
   marketDataCache.delete(symbol);
 
-  if (activeRoots.has(symbol)) {
-    scheduleSymbolEvaluation(symbol);
+  if (isBoundaryScanEnabled() || activeRoots.has(symbol)) {
     return;
   }
 
@@ -2173,7 +2352,7 @@ async function runInitialScan(symbolList) {
   });
 }
 
-async function runDailyOpenBoundaryScan() {
+async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
   if (dailyOpenScanRunning) {
     return;
   }
@@ -2182,8 +2361,13 @@ async function runDailyOpenBoundaryScan() {
 
   try {
     await runExclusiveBatchScan(async () => {
-      const scanStartedAt = Date.now();
-      lastDailyOpenBoundaryAt = scanStartedAt;
+      const scanStartedAt =
+        Number.isFinite(Number(scheduledBoundaryMs)) &&
+        Number(scheduledBoundaryMs) > 0
+          ? Number(scheduledBoundaryMs)
+          : Date.now();
+      const scanDailyOpenTime = getCurrentDailyOpenTime(scanStartedAt);
+      lastDailyOpenBoundaryAt = Date.now();
 
       marketDataCache.clear();
       pendingLiveRoots.clear();
@@ -2195,7 +2379,10 @@ async function runDailyOpenBoundaryScan() {
         onStaleDaily: (symbol) => staleDailySymbols.add(symbol)
       });
 
-      const summary = currentCriteriaRoots(roots);
+      const freshRoots = roots.filter(
+        (root) => Number(root.dailyCandleTime || 0) >= scanDailyOpenTime
+      );
+      const summary = currentCriteriaRoots(freshRoots);
 
       for (const symbol of ROOT_DEBUG_SYMBOLS) {
         console.log('[root-debug] daily-open summary membership', {
@@ -2206,13 +2393,18 @@ async function runDailyOpenBoundaryScan() {
 
       const [, tvRatingsBySymbol] = await Promise.all([
         sendRootSummary(summary, 'daily-open', { scanStartedAt }),
-        prewarmTradingViewRatings(roots)
+        prewarmTradingViewRatings(freshRoots)
       ]);
 
-      await dispatchRoots(roots, {
+      await dispatchRoots(freshRoots, {
         skipPrewarm: true,
         tvRatingsBySymbol
       });
+
+      console.log(
+        `[strategyEngine] Daily-open scan completed in ${Date.now() - lastDailyOpenBoundaryAt}ms ` +
+          `(freshRoots=${freshRoots.length}, staleDaily=${staleDailySymbols.size}).`
+      );
 
       if (staleDailySymbols.size > 0) {
         console.warn(
@@ -2223,21 +2415,33 @@ async function runDailyOpenBoundaryScan() {
           dailyRefreshCooldownBySymbol.delete(sym);
         }
 
+        const stillStaleSymbols = new Set();
         const retryRoots = await collectCurrentRoots([...staleDailySymbols], {
-          requireCurrentDayCandle: true
+          requireCurrentDayCandle: true,
+          onStaleDaily: (symbol) => stillStaleSymbols.add(symbol)
         });
 
-        if (retryRoots.length > 0) {
-          const retrySummary = currentCriteriaRoots(retryRoots);
+        const freshRetryRoots = retryRoots.filter(
+          (root) => Number(root.dailyCandleTime || 0) >= scanDailyOpenTime
+        );
+
+        if (freshRetryRoots.length > 0) {
+          const retrySummary = currentCriteriaRoots(freshRetryRoots);
           const [, retryTvRatings] = await Promise.all([
             sendRootSummary(retrySummary, 'daily-open', { scanStartedAt }),
-            prewarmTradingViewRatings(retryRoots)
+            prewarmTradingViewRatings(freshRetryRoots)
           ]);
 
-          await dispatchRoots(retryRoots, {
+          await dispatchRoots(freshRetryRoots, {
             skipPrewarm: true,
             tvRatingsBySymbol: retryTvRatings
           });
+        }
+
+        if (stillStaleSymbols.size > 0) {
+          console.warn(
+            `[strategyEngine] Daily-open retry finished with ${stillStaleSymbols.size} symbol(s) still awaiting new 1D candle.`
+          );
         }
       }
     });
@@ -2248,14 +2452,24 @@ async function runDailyOpenBoundaryScan() {
   }
 }
 
-async function runBoundaryScan() {
+async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
   if (boundaryScanRunning) {
+    console.warn(
+      '[strategyEngine] Boundary scan skipped because previous boundary scan is still running.'
+    );
     return;
   }
 
+  const slotMs =
+    Number.isFinite(Number(scheduledBoundaryMs)) &&
+    Number(scheduledBoundaryMs) > 0
+      ? Number(scheduledBoundaryMs)
+      : Date.now();
+
   if (
     isDailyOpenScanEnabled() &&
-    Date.now() - lastDailyOpenBoundaryAt < 60 * 1000
+    (isTimestampOnDailyOpenSlot(slotMs) ||
+      Date.now() - lastDailyOpenBoundaryAt < 45 * 1000)
   ) {
     return;
   }
@@ -2264,7 +2478,8 @@ async function runBoundaryScan() {
 
   try {
     await runExclusiveBatchScan(async () => {
-      const scanStartedAt = Date.now();
+      const scanStartedAt = slotMs;
+      const runStartWall = Date.now();
       marketDataCache.clear();
       pendingLiveRoots.clear();
 
@@ -2290,11 +2505,99 @@ async function runBoundaryScan() {
         skipPrewarm: true,
         tvRatingsBySymbol
       });
+
+      console.log(
+        `[strategyEngine] Boundary scan (${new Date(scanStartedAt).toISOString()}) ` +
+          `completed in ${Date.now() - runStartWall}ms (roots=${roots.length}).`
+      );
     });
   } catch (error) {
     console.error('Boundary scan failed:', error);
   } finally {
     boundaryScanRunning = false;
+  }
+}
+
+async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
+  if (
+    !startupReady ||
+    mtf5mScanRunning ||
+    batchScanRunning ||
+    boundaryScanRunning ||
+    dailyOpenScanRunning
+  ) {
+    return;
+  }
+
+  const slotMs =
+    Number.isFinite(Number(scheduledSlotMs)) &&
+    Number(scheduledSlotMs) > 0
+      ? Number(scheduledSlotMs)
+      : Date.now();
+
+  if (
+    isTimestampOnDailyOpenSlot(slotMs) ||
+    isTimestampOnBoundarySlot(slotMs)
+  ) {
+    return;
+  }
+
+  const activeEntries = [...activeRoots.entries()];
+
+  if (activeEntries.length === 0) {
+    return;
+  }
+
+  mtf5mScanRunning = true;
+  const runStartWall = Date.now();
+
+  try {
+    // Non-blocking warm-up so TradingView requests deduplicate in-flight
+    // without stalling fast MTF alignment checks for aligned symbols.
+    void prewarmTradingViewRatings(
+      activeEntries.map(([symbol]) => symbol),
+      { timeoutMs: TV_PREWARM_WAIT_MS }
+    );
+
+    const concurrency = Math.max(
+      1,
+      Number(config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY)
+    );
+
+    await mapWithConcurrency(
+      activeEntries,
+      concurrency,
+      async ([symbol, entry]) => {
+        try {
+          await evaluateSymbol(symbol, {
+            discoveredRoot: entry?.root
+              ? {
+                  symbol,
+                  dailyCandleTime: entry.dailyCandleTime,
+                  reason: entry.root.reason,
+                  root: entry.root,
+                  currentCriteriaMatched: false,
+                  newlyDiscovered: false
+                }
+              : null,
+            skipFreshBucketGraceMs: 0,
+            mtfMaxAttempts: 2
+          });
+        } catch (error) {
+          console.error(
+            `[strategyEngine] 5m MTF alignment check failed for ${symbol}:`,
+            error.message
+          );
+        }
+      }
+    );
+
+    console.log(
+      `[strategyEngine] 5m MTF alignment scan (${new Date(slotMs).toISOString()}) ` +
+        `checked ${activeEntries.length} active root(s) in ${Date.now() - runStartWall}ms.`
+    );
+  } finally {
+    mtf5mScanRunning = false;
   }
 }
 
@@ -2371,46 +2674,74 @@ function getBoundaryScanIntervalMs() {
     : 15 * 60 * 1000;
 }
 
-function nextIntervalBoundaryDelayMs(
-  intervalMs,
-  settleBufferMs = BOUNDARY_SETTLE_BUFFER_MS
-) {
+function getEffectiveBoundaryIntervalMs() {
+  return shouldAlignBoundaryToCandle()
+    ? BYBIT_TF_MS[resolveBoundaryScanTimeframe()] || getBoundaryScanIntervalMs()
+    : getBoundaryScanIntervalMs();
+}
+
+function isTimestampOnDailyOpenSlot(tsMs) {
+  if (!isDailyOpenScanEnabled()) {
+    return false;
+  }
+
+  const remainder = tsMs % BYBIT_TF_MS.D;
+  return remainder < 20 * 1000 || BYBIT_TF_MS.D - remainder < 20 * 1000;
+}
+
+function isTimestampOnBoundarySlot(tsMs) {
+  if (!isBoundaryScanEnabled()) {
+    return false;
+  }
+
+  const intervalMs = Math.max(60 * 1000, getEffectiveBoundaryIntervalMs());
+  const remainder = tsMs % intervalMs;
+  return remainder < 20 * 1000 || intervalMs - remainder < 20 * 1000;
+}
+
+function nextSlotTimeMs(intervalMs, lastSlotMs = 0, nowMs = Date.now()) {
   const safeIntervalMs = Math.max(
     60 * 1000,
     Number(intervalMs) || 15 * 60 * 1000
   );
+  const currentBucketEnd =
+    (Math.floor(nowMs / safeIntervalMs) + 1) * safeIntervalMs;
 
-  const now = Date.now();
-  const remainder = now % safeIntervalMs;
-
-  if (remainder === 0) {
-    return safeIntervalMs + settleBufferMs;
+  if (lastSlotMs >= currentBucketEnd) {
+    return lastSlotMs + safeIntervalMs;
   }
 
-  const nextBoundary = now + (safeIntervalMs - remainder);
+  return currentBucketEnd;
+}
 
-  return Math.max(250, nextBoundary - now + settleBufferMs);
+function nextIntervalBoundaryDelayMs(
+  intervalMs,
+  settleBufferMs = BOUNDARY_SETTLE_BUFFER_MS
+) {
+  const nextBoundary = nextSlotTimeMs(intervalMs);
+  return Math.max(250, nextBoundary - Date.now() + settleBufferMs);
 }
 
 function scheduleNextBoundary() {
-  const delayMs = shouldAlignBoundaryToCandle()
-    ? nextWallClockBoundaryDelayMs(
-        resolveBoundaryScanTimeframe(),
-        BOUNDARY_SETTLE_BUFFER_MS
-      )
-    : nextIntervalBoundaryDelayMs(
-        getBoundaryScanIntervalMs(),
-        BOUNDARY_SETTLE_BUFFER_MS
-      );
+  const intervalMs = getEffectiveBoundaryIntervalMs();
+  const targetBoundaryMs = nextSlotTimeMs(
+    intervalMs,
+    lastScheduledBoundarySlotMs
+  );
+  lastScheduledBoundarySlotMs = targetBoundaryMs;
 
-  const timer = setTimeout(async () => {
-    try {
-      await runBoundaryScan();
-    } catch (error) {
-      console.error('Scheduled boundary scan error:', error);
-    } finally {
-      scheduleNextBoundary();
-    }
+  const delayMs = Math.max(
+    250,
+    targetBoundaryMs + BOUNDARY_SETTLE_BUFFER_MS - Date.now()
+  );
+
+  const timer = setTimeout(() => {
+    scheduleNextBoundary();
+    void runBoundaryScan({ scheduledBoundaryMs: targetBoundaryMs }).catch(
+      (error) => {
+        console.error('Scheduled boundary scan error:', error);
+      }
+    );
   }, delayMs);
 
   timer.unref?.();
@@ -2424,16 +2755,49 @@ function scheduleNextDailyOpenBoundary() {
         DAILY_OPEN_SETTLE_BUFFER_MS
     )
   );
+  const targetBoundaryMs = nextSlotTimeMs(
+    BYBIT_TF_MS.D,
+    lastScheduledDailyOpenSlotMs
+  );
+  lastScheduledDailyOpenSlotMs = targetBoundaryMs;
 
-  const timer = setTimeout(async () => {
-    try {
-      await runDailyOpenBoundaryScan();
-    } catch (error) {
+  const delayMs = Math.max(
+    250,
+    targetBoundaryMs + settleBuffer - Date.now()
+  );
+
+  const timer = setTimeout(() => {
+    scheduleNextDailyOpenBoundary();
+    void runDailyOpenBoundaryScan({
+      scheduledBoundaryMs: targetBoundaryMs
+    }).catch((error) => {
       console.error('Scheduled 1D open boundary scan error:', error);
-    } finally {
-      scheduleNextDailyOpenBoundary();
-    }
-  }, nextIntervalBoundaryDelayMs(BYBIT_TF_MS.D, settleBuffer));
+    });
+  }, delayMs);
+
+  timer.unref?.();
+}
+
+function scheduleNextMtf5mScan() {
+  const targetSlotMs = nextSlotTimeMs(
+    BYBIT_TF_MS['5'],
+    lastScheduledMtf5mSlotMs
+  );
+  lastScheduledMtf5mSlotMs = targetSlotMs;
+
+  const delayMs = Math.max(
+    250,
+    targetSlotMs + MTF_5M_SETTLE_BUFFER_MS - Date.now()
+  );
+
+  const timer = setTimeout(() => {
+    scheduleNextMtf5mScan();
+    void runMtf5mAlignmentScan({ scheduledSlotMs: targetSlotMs }).catch(
+      (error) => {
+        console.error('Scheduled 5m MTF alignment scan error:', error);
+      }
+    );
+  }, delayMs);
 
   timer.unref?.();
 }
@@ -2603,6 +2967,10 @@ async function bootstrapStrategy() {
   if (isBoundaryScanEnabled()) {
     scheduleNextBoundary();
   }
+
+  if (isMtf5mScanEnabled()) {
+    scheduleNextMtf5mScan();
+  }
 }
 
 module.exports = {
@@ -2611,5 +2979,6 @@ module.exports = {
   evaluateAndDispatchSymbol: evaluateSymbol,
   syncOpenTradesFromMarket,
   runBoundaryScan,
-  runDailyOpenBoundaryScan
+  runDailyOpenBoundaryScan,
+  runMtf5mAlignmentScan
 };
