@@ -13,11 +13,20 @@ const {
   resolveBybitNetwork,
   invalidateAccountEquityCache
 } = require('./liquidityGuard');
+const { sendTelegramMessage } = require('./telegram');
+const {
+  formatTrailingStopAlert,
+  formatTradeClosedAlert,
+  formatTradeErrorAlert
+} = require('./telegramFormatter');
 
 const RECV_WINDOW = '5000';
 const INSTRUMENT_CACHE_TTL_MS = 60 * 60 * 1000;
 const POSITION_RECONCILE_DEFAULT_MS = 15 * 1000;
 const DB_SAVE_MAX_ATTEMPTS = 3;
+const TRADE_ALERT_DEDUPE_TTL_MS = 60 * 1000;
+const TRADE_ERROR_DEDUPE_TTL_MS = 5 * 60 * 1000;
+const TRADE_SKIP_DEDUPE_TTL_MS = 5 * 60 * 1000;
 
 const instrumentMetaCache = new Map();
 const hedgeModeCache = new Map(); // key: baseUrl -> boolean
@@ -28,6 +37,43 @@ const inFlightEntries = new Set();
 function safeInvalidateEquityCache() {
   if (typeof invalidateAccountEquityCache === 'function') {
     invalidateAccountEquityCache();
+  }
+}
+
+function markAlertedError(error) {
+  if (error && typeof error === 'object') {
+    try {
+      Object.defineProperty(error, '_tradeAlertSent', {
+        value: true,
+        enumerable: false,
+        configurable: true
+      });
+    } catch (_) {
+      // Ignore non-extensible error objects
+    }
+  }
+  return error;
+}
+
+async function safeSendTradeAlert(
+  text,
+  dedupeKey,
+  ttlMs = TRADE_ALERT_DEDUPE_TTL_MS
+) {
+  if (!text || typeof sendTelegramMessage !== 'function') {
+    return null;
+  }
+
+  try {
+    return await sendTelegramMessage(text, {
+      dedupeKey,
+      ttlMs
+    });
+  } catch (error) {
+    console.warn(
+      `[openTradeTracker] Telegram trade alert failed (${dedupeKey}): ${error.message}`
+    );
+    return null;
   }
 }
 
@@ -433,13 +479,36 @@ async function ensureLeverage(symbol, leverage) {
       return { confirmed: true, cached: false };
     }
 
+    const warnMsg = `${res.retCode} ${res.retMsg}`;
     console.warn(
-      `[openTradeTracker] set-leverage warning for ${symbol} (${res.network}): ${res.retCode} ${res.retMsg}`
+      `[openTradeTracker] set-leverage warning for ${symbol} (${res.network}): ${warnMsg}`
+    );
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'warn',
+        stage: 'set_leverage',
+        network: res.network || env.network,
+        message: `Bybit set-leverage returned ${warnMsg}`
+      }),
+      `trade-lev:${symbol}:${res.retCode}`,
+      TRADE_ERROR_DEDUPE_TTL_MS
     );
     return { confirmed: false, cached: false };
   } catch (error) {
     console.warn(
       `[openTradeTracker] set-leverage failed for ${symbol}: ${error.message}`
+    );
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'warn',
+        stage: 'set_leverage',
+        network: env.network,
+        message: error.message
+      }),
+      `trade-lev:${symbol}:error`,
+      TRADE_ERROR_DEDUPE_TTL_MS
     );
     return { confirmed: false, cached: false };
   }
@@ -452,8 +521,21 @@ async function placeBybitMarketEntry(symbol, plan) {
   const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
 
   if (openCount >= maxOpenTrades) {
+    const skipMsg = `MAX_TRADES_REACHED (${openCount}/${maxOpenTrades})`;
     console.warn(
-      `[openTradeTracker] Skipped ${env.network} order for ${symbol}: MAX_TRADES_REACHED (${openCount}/${maxOpenTrades})`
+      `[openTradeTracker] Skipped ${env.network} order for ${symbol}: ${skipMsg}`
+    );
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'skip',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: skipMsg
+      }),
+      `trade-skip:${symbol}:MAX_TRADES_REACHED`,
+      TRADE_SKIP_DEDUPE_TTL_MS
     );
     return null;
   }
@@ -478,6 +560,18 @@ async function placeBybitMarketEntry(symbol, plan) {
       `[openTradeTracker] Skipped ${env.network} order for ${symbol}: ${sizing.reason}`,
       sizing.details || ''
     );
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'skip',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: `${sizing.reason || 'Liquidity/sizing check rejected entry'}`
+      }),
+      `trade-skip:${symbol}:${sizing.reason || 'sizing'}`,
+      TRADE_SKIP_DEDUPE_TTL_MS
+    );
     return null;
   }
 
@@ -487,8 +581,19 @@ async function placeBybitMarketEntry(symbol, plan) {
       : Number(sizing.notionalSizeUsd);
 
   if (!Number.isFinite(effectiveNotional) || effectiveNotional <= 0) {
-    console.warn(
-      `[openTradeTracker] Invalid notional size (${effectiveNotional}) for ${symbol}`
+    const msg = `Invalid notional size (${effectiveNotional})`;
+    console.warn(`[openTradeTracker] ${msg} for ${symbol}`);
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'skip',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: msg
+      }),
+      `trade-skip:${symbol}:invalid-notional`,
+      TRADE_SKIP_DEDUPE_TTL_MS
     );
     return null;
   }
@@ -501,7 +606,20 @@ async function placeBybitMarketEntry(symbol, plan) {
         Number(plan.price || 0);
 
   if (!(referencePrice > 0)) {
-    throw new Error(`Invalid reference price for ${symbol}`);
+    const err = new Error(`Invalid reference price for ${symbol}`);
+    await safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'error',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: err.message
+      }),
+      `trade-err:${symbol}:invalid-ref-price`,
+      TRADE_ERROR_DEDUPE_TTL_MS
+    );
+    throw markAlertedError(err);
   }
 
   let rawQty = effectiveNotional / referencePrice;
@@ -513,15 +631,37 @@ async function placeBybitMarketEntry(symbol, plan) {
   const qtyNum = Number(roundedQty || 0);
 
   if (!roundedQty || qtyNum <= 0 || qtyNum < meta.minOrderQty) {
-    console.warn(
-      `[openTradeTracker] Qty ${roundedQty} below minOrderQty ${meta.minOrderQty} for ${symbol}`
+    const msg = `Qty ${roundedQty} below minOrderQty ${meta.minOrderQty}`;
+    console.warn(`[openTradeTracker] ${msg} for ${symbol}`);
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'skip',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: msg
+      }),
+      `trade-skip:${symbol}:min-qty`,
+      TRADE_SKIP_DEDUPE_TTL_MS
     );
     return null;
   }
 
   if (qtyNum * referencePrice < meta.minNotionalValue) {
-    console.warn(
-      `[openTradeTracker] Notional ${(qtyNum * referencePrice).toFixed(2)} below minNotional ${meta.minNotionalValue} for ${symbol}`
+    const msg = `Notional ${(qtyNum * referencePrice).toFixed(2)} below minNotional ${meta.minNotionalValue}`;
+    console.warn(`[openTradeTracker] ${msg} for ${symbol}`);
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'skip',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: msg
+      }),
+      `trade-skip:${symbol}:min-notional`,
+      TRADE_SKIP_DEDUPE_TTL_MS
     );
     return null;
   }
@@ -571,9 +711,24 @@ async function placeBybitMarketEntry(symbol, plan) {
       : tpNum > 0 && tpNum < referencePrice;
 
   if (!slValid) {
-    throw new Error(
+    const err = new Error(
       `Refusing to open unprotected ${bybitSide} position for ${symbol}: invalid SL ${roundedSl} vs reference ${referencePrice}`
     );
+    await safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'error',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: err.message,
+        entryPrice: referencePrice,
+        stopLoss: roundedSl
+      }),
+      `trade-err:${symbol}:invalid-sl`,
+      TRADE_ERROR_DEDUPE_TTL_MS
+    );
+    throw markAlertedError(err);
   }
 
   const positionIdx = resolvePositionIdx(bybitSide, env.baseUrl);
@@ -610,9 +765,25 @@ async function placeBybitMarketEntry(symbol, plan) {
   }
 
   if (res.retCode !== 0) {
-    throw new Error(
+    const err = new Error(
       `Bybit ${env.network} entry order failed (${res.retCode}): ${res.retMsg}`
     );
+    await safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'error',
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        network: env.network,
+        message: err.message,
+        entryPrice: referencePrice,
+        stopLoss: roundedSl,
+        takeProfit: tpValid ? roundedTp : null
+      }),
+      `trade-err:${symbol}:entry-${res.retCode}`,
+      TRADE_ALERT_DEDUPE_TTL_MS
+    );
+    throw markAlertedError(err);
   }
 
   safeInvalidateEquityCache();
@@ -732,7 +903,7 @@ async function markTradeClosedSafe(symbol, reason) {
   }
 }
 
-async function saveOpenTradeWithRetry(trade, isLiveOrder) {
+async function saveOpenTradeWithRetry(trade, isLiveOrder, executionMeta = null) {
   let lastError = null;
 
   for (let attempt = 1; attempt <= DB_SAVE_MAX_ATTEMPTS; attempt += 1) {
@@ -750,8 +921,26 @@ async function saveOpenTradeWithRetry(trade, isLiveOrder) {
   }
 
   if (isLiveOrder) {
+    const criticalMsg =
+      `Live position opened but DB save failed after ${DB_SAVE_MAX_ATTEMPTS} attempts! Manual reconciliation required. (${lastError?.message || 'unknown DB error'})`;
     console.error(
       `[openTradeTracker] CRITICAL: Live position opened for ${trade.symbol} (${trade.side} @ ${trade.entry_price}, SL=${trade.stop_loss}, TP=${trade.take_profit}) but DB save failed after ${DB_SAVE_MAX_ATTEMPTS} attempts! Manual reconciliation required.`
+    );
+    await safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol: trade.symbol,
+        severity: 'critical',
+        stage: 'db_save',
+        side: trade.side,
+        network: executionMeta?.network || getExecutionEnv().network,
+        message: criticalMsg,
+        entryPrice: trade.entry_price,
+        stopLoss: trade.stop_loss,
+        takeProfit: trade.take_profit,
+        orderId: executionMeta?.orderId || null
+      }),
+      `trade-db-critical:${trade.symbol}:${executionMeta?.orderId || Date.now()}`,
+      TRADE_ERROR_DEDUPE_TTL_MS
     );
   }
 
@@ -803,15 +992,36 @@ async function ensureTradeFromSignal(signal, plan) {
     let execution = null;
 
     if (canExecuteLiveOrders()) {
-      execution = await placeBybitMarketEntry(symbol, {
-        ...plan,
-        side,
-        price: rawEntryPrice,
-        stopLoss,
-        takeProfit,
-        slPercent,
-        tpPercent
-      });
+      try {
+        execution = await placeBybitMarketEntry(symbol, {
+          ...plan,
+          side,
+          price: rawEntryPrice,
+          stopLoss,
+          takeProfit,
+          slPercent,
+          tpPercent
+        });
+      } catch (error) {
+        if (!error?._tradeAlertSent) {
+          await safeSendTradeAlert(
+            formatTradeErrorAlert({
+              symbol,
+              severity: 'error',
+              stage: 'entry_order',
+              side,
+              network: getExecutionEnv().network,
+              message: error?.message || 'Unexpected entry execution error',
+              entryPrice: rawEntryPrice,
+              stopLoss,
+              takeProfit
+            }),
+            `trade-err:${symbol}:entry-exception`,
+            TRADE_ALERT_DEDUPE_TTL_MS
+          );
+        }
+        throw error;
+      }
 
       if (!execution) {
         return null;
@@ -833,7 +1043,11 @@ async function ensureTradeFromSignal(signal, plan) {
       score: Number(signal.customScore || 0)
     };
 
-    const saved = await saveOpenTradeWithRetry(trade, Boolean(execution));
+    const saved = await saveOpenTradeWithRetry(
+      trade,
+      Boolean(execution),
+      execution
+    );
 
     if (execution && saved && typeof saved === 'object') {
       Object.defineProperties(saved, {
@@ -880,11 +1094,37 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
             `[openTradeTracker] ${symbol} no longer open on ${env.network}; marking DB trade closed.`
           );
           await markTradeClosedSafe(symbol, 'exchange_position_closed');
+          await safeSendTradeAlert(
+            formatTradeClosedAlert({
+              symbol,
+              side,
+              network: env.network,
+              reason: 'exchange_position_closed',
+              entryPrice: Number(trade.entry_price || 0),
+              exitPrice: effectivePrice,
+              stopLoss: Number(trade.stop_loss || 0),
+              takeProfit: Number(trade.take_profit || 0)
+            }),
+            `trade-closed:${symbol}:${trade.id || trade.entry_price || 'reconcile'}`,
+            TRADE_ALERT_DEDUPE_TTL_MS
+          );
           return;
         }
       } catch (error) {
         console.warn(
           `[openTradeTracker] Position reconciliation failed for ${symbol}: ${error.message}`
+        );
+        void safeSendTradeAlert(
+          formatTradeErrorAlert({
+            symbol,
+            severity: 'warn',
+            stage: 'position_reconcile',
+            side,
+            network: env.network,
+            message: error.message
+          }),
+          `trade-reconcile-err:${symbol}`,
+          10 * 60 * 1000
         );
       }
     }
@@ -933,11 +1173,52 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     hardMaPeriod: 14
   });
 
+  const alertNetwork = liveOrdersEnabled ? env.network : 'paper';
+
   if (result.shouldExit) {
+    let closeRes = null;
     if (liveOrdersEnabled) {
-      await closeBybitPosition(symbol, side, result.reason);
+      try {
+        closeRes = await closeBybitPosition(symbol, side, result.reason);
+      } catch (error) {
+        await safeSendTradeAlert(
+          formatTradeErrorAlert({
+            symbol,
+            severity: 'critical',
+            stage: 'close_order',
+            side,
+            network: env.network,
+            message: `Exit (${result.reason}) failed: ${error.message}`,
+            entryPrice: Number(trade.entry_price || 0),
+            stopLoss: Number(trade.stop_loss || 0),
+            takeProfit: Number(trade.take_profit || 0)
+          }),
+          `trade-close-err:${symbol}:${result.reason}`,
+          TRADE_ALERT_DEDUPE_TTL_MS
+        );
+        throw error;
+      }
     }
-    await markTradeClosedSafe(symbol, result.reason);
+    const finalReason = closeRes?.alreadyClosed
+      ? 'exchange_position_closed'
+      : result.reason;
+    await markTradeClosedSafe(symbol, finalReason);
+    await safeSendTradeAlert(
+      formatTradeClosedAlert({
+        symbol,
+        side,
+        network: alertNetwork,
+        reason: finalReason,
+        entryPrice: Number(trade.entry_price || 0),
+        exitPrice: effectivePrice,
+        stopLoss: Number(trade.stop_loss || 0),
+        takeProfit: Number(trade.take_profit || 0),
+        qty: closeRes?.qty || null,
+        orderId: closeRes?.orderId || null
+      }),
+      `trade-closed:${symbol}:${trade.id || finalReason}:${closeRes?.orderId || 'flat'}`,
+      TRADE_ALERT_DEDUPE_TTL_MS
+    );
     return;
   }
 
@@ -955,11 +1236,39 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
         const stopRes = await updateBybitTrailingStop(symbol, side, nextStop);
         if (stopRes.alreadyClosed) {
           await markTradeClosedSafe(symbol, 'exchange_position_closed');
+          await safeSendTradeAlert(
+            formatTradeClosedAlert({
+              symbol,
+              side,
+              network: env.network,
+              reason: 'exchange_position_closed',
+              entryPrice: Number(trade.entry_price || 0),
+              exitPrice: effectivePrice,
+              stopLoss: prevStop,
+              takeProfit: Number(trade.take_profit || 0)
+            }),
+            `trade-closed:${symbol}:${trade.id || prevStop}:sl-sync-closed`,
+            TRADE_ALERT_DEDUPE_TTL_MS
+          );
           return;
         }
         if (!stopRes.updated) {
-          console.warn(
-            `[openTradeTracker] Skipping DB stop update for ${symbol}: exchange stop was not updated.`
+          const msg = `Skipping DB stop update: exchange stop was not updated (target SL=${nextStop}).`;
+          console.warn(`[openTradeTracker] ${symbol}: ${msg}`);
+          void safeSendTradeAlert(
+            formatTradeErrorAlert({
+              symbol,
+              severity: 'warn',
+              stage: 'trading_stop_update',
+              side,
+              network: env.network,
+              message: msg,
+              entryPrice: Number(trade.entry_price || 0),
+              stopLoss: nextStop,
+              takeProfit: Number(trade.take_profit || 0)
+            }),
+            `trade-sl-skip:${symbol}:${nextStop}`,
+            TRADE_ERROR_DEDUPE_TTL_MS
           );
           return;
         }
@@ -969,6 +1278,21 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
       } catch (error) {
         console.error(
           `[openTradeTracker] Failed to update exchange trailing stop for ${symbol}: ${error.message}`
+        );
+        void safeSendTradeAlert(
+          formatTradeErrorAlert({
+            symbol,
+            severity: 'error',
+            stage: 'trading_stop_update',
+            side,
+            network: env.network,
+            message: error.message,
+            entryPrice: Number(trade.entry_price || 0),
+            stopLoss: nextStop,
+            takeProfit: Number(trade.take_profit || 0)
+          }),
+          `trade-sl-err:${symbol}:${nextStop}`,
+          TRADE_ERROR_DEDUPE_TTL_MS
         );
         // Do NOT update DB stop_loss when exchange stop update failed
         return;
@@ -982,6 +1306,20 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     };
 
     await saveOpenTrade(tradeToSave);
+
+    void safeSendTradeAlert(
+      formatTrailingStopAlert({
+        symbol,
+        side,
+        network: alertNetwork,
+        entryPrice: Number(trade.entry_price || 0),
+        previousStop: prevStop,
+        newStop: persistedStop,
+        currentPrice: effectivePrice
+      }),
+      `trade-sl-moved:${symbol}:${persistedStop}`,
+      TRADE_ALERT_DEDUPE_TTL_MS
+    );
   }
 }
 
