@@ -25,53 +25,80 @@ function formatMtfValues(mtfValues = {}) {
     .join(' | ');
 }
 
+function hasValidTvScore(signal) {
+  return (
+    signal?.tvScoreAvailable === true &&
+    signal?.tvScore !== null &&
+    signal?.tvScore !== undefined &&
+    Number.isFinite(Number(signal.tvScore))
+  );
+}
+
+function dedupeSummarySignals(signals) {
+  const bySymbol = new Map();
+
+  for (const signal of signals || []) {
+    const symbol = String(signal?.symbol || '')
+      .trim()
+      .toUpperCase();
+
+    if (!symbol) {
+      continue;
+    }
+
+    const existing = bySymbol.get(symbol);
+    if (!existing || (!hasValidTvScore(existing) && hasValidTvScore(signal))) {
+      bySymbol.set(symbol, {
+        ...signal,
+        symbol
+      });
+    }
+  }
+
+  return [...bySymbol.values()].sort((a, b) =>
+    a.symbol.localeCompare(b.symbol)
+  );
+}
+
+function formatTvRating(signal) {
+  if (!hasValidTvScore(signal)) {
+    return 'N/A (unavailable)';
+  }
+
+  const raw = Number(signal.tvScore).toFixed(2);
+  const percent =
+    signal.tvScorePercent !== null &&
+    signal.tvScorePercent !== undefined &&
+    Number.isFinite(Number(signal.tvScorePercent))
+      ? `, ${Number(signal.tvScorePercent).toFixed(1)}%`
+      : '';
+
+  return `${raw} / 1${percent} (${signal.tvScoreLabel || 'unrated'})`;
+}
+
 function formatSummaryTelegram(signals) {
-  const symbols = [
-    ...new Set(
-      (signals || [])
-        .map(signal =>
-          String(signal?.symbol || '')
-            .trim()
-            .toUpperCase()
-        )
-        .filter(Boolean)
-    )
-  ].sort();
+  const entries = dedupeSummarySignals(signals);
 
   return [
-    `Valid 1D signals: ${symbols.length}`,
+    `Valid 1D signals: ${entries.length}`,
     'A-Z list:',
-    ...symbols.map(symbol => `${symbol}: 1`)
+    ...entries.map((entry) => `${entry.symbol}: ${formatTvRating(entry)}`)
   ].join('\n');
 }
 
 function formatSummaryTelegramChunks(signals, maxLength = 3500) {
-  const symbols = [
-    ...new Set(
-      (signals || [])
-        .map(signal =>
-          String(signal?.symbol || '')
-            .trim()
-            .toUpperCase()
-        )
-        .filter(Boolean)
-    )
-  ].sort();
+  const entries = dedupeSummarySignals(signals);
 
-  const header =
-    `Valid 1D signals: ${symbols.length}\nA-Z list:`;
+  const header = `Valid 1D signals: ${entries.length}\nA-Z list:`;
 
   const chunks = [];
   let lines = [];
   let currentLength = header.length;
 
-  for (const symbol of symbols) {
-    const line = `${symbol}: 1`;
+  for (const entry of entries) {
+    const line = `${entry.symbol}: ${formatTvRating(entry)}`;
 
-    if (
-      lines.length &&
-      currentLength + line.length + 1 > maxLength
-    ) {
+    if (lines.length && currentLength + line.length + 1 > maxLength) {
       chunks.push(`${header}\n${lines.join('\n')}`);
       lines = [];
       currentLength = header.length;
@@ -88,24 +115,6 @@ function formatSummaryTelegramChunks(signals, maxLength = 3500) {
   return chunks;
 }
 
-function formatTvRating(signal) {
-  if (
-    signal?.tvScoreAvailable !== true ||
-    !Number.isFinite(Number(signal.tvScore))
-  ) {
-    return 'N/A (unavailable)';
-  }
-
-  const raw = Number(signal.tvScore).toFixed(2);
-  const percent = Number.isFinite(
-    Number(signal.tvScorePercent)
-  )
-    ? `, ${Number(signal.tvScorePercent).toFixed(1)}%`
-    : '';
-
-  return `${raw} / 1${percent} (${signal.tvScoreLabel || 'unrated'})`;
-}
-
 function formatIsoTime(raw) {
   const number = Number(raw);
 
@@ -113,24 +122,22 @@ function formatIsoTime(raw) {
     return 'N/A';
   }
 
-  const milliseconds =
-    number < 1e12
-      ? number * 1000
-      : number;
+  const milliseconds = number < 1e12 ? number * 1000 : number;
 
   const date = new Date(milliseconds);
 
-  return Number.isNaN(date.getTime())
-    ? 'N/A'
-    : date.toISOString();
+  return Number.isNaN(date.getTime()) ? 'N/A' : date.toISOString();
 }
 
 function formatOpenPrice(raw) {
   const number = Number(raw);
 
-  return Number.isFinite(number) && number > 0
-    ? String(number)
-    : 'N/A';
+  return Number.isFinite(number) && number > 0 ? String(number) : 'N/A';
+}
+
+function formatPriceValue(raw) {
+  const number = Number(raw);
+  return Number.isFinite(number) && number > 0 ? String(number) : null;
 }
 
 function formatMtfAlignmentAlert(signal) {
@@ -139,9 +146,7 @@ function formatMtfAlignmentAlert(signal) {
     signal?.latestFlippedBullishTimeframe ||
     signal?.mtfLatestFlippedBullish ||
     null;
-  const latestFlipTf = rawFlipTf
-    ? formatTimeframe(rawFlipTf)
-    : 'none';
+  const latestFlipTf = rawFlipTf ? formatTimeframe(rawFlipTf) : 'none';
 
   return [
     `MTF Alignment Alert: ${signal.symbol}`,
@@ -162,25 +167,17 @@ function formatMtfAlignmentAlert(signal) {
     `Stop: ${signal.trailingStop || 'higher_lows or close below 14MA'}`,
     `TP: ${signal.takeProfit || '3%'}`,
     `Action: ${
-      signal.action ||
-      (
-        signal.decision === 'accept'
-          ? 'open'
-          : 'monitor'
-      )
+      signal.action || (signal.decision === 'accept' ? 'open' : 'monitor')
     }`
   ].join('\n');
 }
 
 function formatRecommendationTelegram(item) {
-  const tfString =
-    formatMtfValues(item.mtfValues || {});
+  const tfString = formatMtfValues(item.mtfValues || {});
 
-  const tvRating =
-    item.tvScoreAvailable === true &&
-    Number.isFinite(Number(item.tvScore))
-      ? `${Number(item.tvScore).toFixed(2)} / 1 (${item.tvScoreLabel || 'unrated'})`
-      : 'N/A (unavailable)';
+  const tvRating = hasValidTvScore(item)
+    ? `${Number(item.tvScore).toFixed(2)} / 1 (${item.tvScoreLabel || 'unrated'})`
+    : 'N/A (unavailable)';
 
   const lines = [
     `Recommended Trade: ${item.symbol}`,
@@ -203,7 +200,10 @@ function formatRecommendationTelegram(item) {
     if (Number.isFinite(Number(plan.stopLoss)) && Number(plan.stopLoss) > 0) {
       lines.push(`SL: ${plan.stopLoss}`);
     }
-    if (Number.isFinite(Number(plan.takeProfit)) && Number(plan.takeProfit) > 0) {
+    if (
+      Number.isFinite(Number(plan.takeProfit)) &&
+      Number(plan.takeProfit) > 0
+    ) {
       lines.push(`TP: ${plan.takeProfit}`);
     }
     if (Number.isFinite(Number(plan.qty)) && Number(plan.qty) > 0) {
@@ -223,9 +223,158 @@ function formatRecommendationTelegram(item) {
   return lines.join('\n');
 }
 
+function formatTrailingStopAlert(payload = {}) {
+  const symbol = String(payload.symbol || 'UNKNOWN').toUpperCase();
+  const side = String(payload.side || 'long').toLowerCase();
+  const entryPrice = Number(payload.entryPrice || 0);
+  const previousStop = Number(payload.previousStop || 0);
+  const newStop = Number(payload.newStop || 0);
+
+  const isBreakEven =
+    typeof payload.isBreakEven === 'boolean'
+      ? payload.isBreakEven
+      : entryPrice > 0 &&
+        previousStop > 0 &&
+        newStop > 0 &&
+        (side === 'short'
+          ? previousStop > entryPrice && newStop <= entryPrice
+          : previousStop < entryPrice && newStop >= entryPrice);
+
+  const header = isBreakEven
+    ? `Break-Even Stop Moved: ${symbol}`
+    : `Trailing Stop Updated: ${symbol}`;
+
+  const lines = [header, `Side: ${side}`];
+
+  if (payload.network) {
+    lines.push(`Network: ${payload.network}`);
+  }
+  const entryStr = formatPriceValue(entryPrice);
+  if (entryStr) {
+    lines.push(`Entry: ${entryStr}`);
+  }
+  const prevStr = formatPriceValue(previousStop);
+  if (prevStr) {
+    lines.push(`Previous SL: ${prevStr}`);
+  }
+  const nextStr = formatPriceValue(newStop);
+  if (nextStr) {
+    lines.push(`New SL: ${nextStr}`);
+  }
+  const currentStr = formatPriceValue(payload.currentPrice);
+  if (currentStr) {
+    lines.push(`Current Price: ${currentStr}`);
+  }
+  lines.push(`Time: ${payload.time || new Date().toISOString()}`);
+
+  return lines.join('\n');
+}
+
+function formatTradeExitReason(reason) {
+  const raw = String(reason || 'closed').trim();
+  const labels = {
+    take_profit_hit: 'Take Profit Hit',
+    stop_loss_hit: 'Stop Loss Hit',
+    close_below_14ma: 'Close Below 14MA',
+    close_above_14ma: 'Close Above 14MA',
+    exchange_position_closed: 'Exchange Position Closed (SL/TP/Manual)'
+  };
+
+  return labels[raw] ? `${labels[raw]} (${raw})` : raw;
+}
+
+function formatTradeClosedAlert(payload = {}) {
+  const symbol = String(payload.symbol || 'UNKNOWN').toUpperCase();
+  const side = String(payload.side || 'long').toLowerCase();
+
+  const lines = [
+    `Trade Closed: ${symbol}`,
+    `Side: ${side}`
+  ];
+
+  if (payload.network) {
+    lines.push(`Network: ${payload.network}`);
+  }
+  lines.push(`Reason: ${formatTradeExitReason(payload.reason)}`);
+
+  const entryStr = formatPriceValue(payload.entryPrice);
+  if (entryStr) {
+    lines.push(`Entry: ${entryStr}`);
+  }
+  const exitStr = formatPriceValue(payload.exitPrice);
+  if (exitStr) {
+    lines.push(`Exit Price: ${exitStr}`);
+  }
+  const slStr = formatPriceValue(payload.stopLoss);
+  if (slStr) {
+    lines.push(`SL at Close: ${slStr}`);
+  }
+  const tpStr = formatPriceValue(payload.takeProfit);
+  if (tpStr) {
+    lines.push(`TP at Close: ${tpStr}`);
+  }
+  if (payload.qty !== undefined && payload.qty !== null && String(payload.qty) !== '') {
+    lines.push(`Qty: ${payload.qty}`);
+  }
+  if (payload.orderId) {
+    lines.push(`Order ID: ${payload.orderId}`);
+  }
+  lines.push(`Time: ${payload.time || new Date().toISOString()}`);
+
+  return lines.join('\n');
+}
+
+function formatTradeErrorAlert(payload = {}) {
+  const symbol = String(payload.symbol || 'UNKNOWN').toUpperCase();
+  const severity = String(payload.severity || 'error').toLowerCase();
+  const prefix =
+    severity === 'critical'
+      ? 'CRITICAL Trade Alert'
+      : severity === 'skip'
+        ? 'Trade Skipped'
+        : severity === 'warn'
+          ? 'Trade Warning'
+          : 'Trade Error';
+
+  const lines = [`${prefix}: ${symbol}`];
+
+  if (payload.stage) {
+    lines.push(`Stage: ${payload.stage}`);
+  }
+  if (payload.side) {
+    lines.push(`Side: ${String(payload.side).toLowerCase()}`);
+  }
+  if (payload.network) {
+    lines.push(`Network: ${payload.network}`);
+  }
+  lines.push(`Detail: ${payload.message || 'Unknown error'}`);
+
+  const entryStr = formatPriceValue(payload.entryPrice);
+  if (entryStr) {
+    lines.push(`Entry: ${entryStr}`);
+  }
+  const slStr = formatPriceValue(payload.stopLoss);
+  if (slStr) {
+    lines.push(`SL: ${slStr}`);
+  }
+  const tpStr = formatPriceValue(payload.takeProfit);
+  if (tpStr) {
+    lines.push(`TP: ${tpStr}`);
+  }
+  if (payload.orderId) {
+    lines.push(`Order ID: ${payload.orderId}`);
+  }
+  lines.push(`Time: ${payload.time || new Date().toISOString()}`);
+
+  return lines.join('\n');
+}
+
 module.exports = {
   formatSummaryTelegram,
   formatSummaryTelegramChunks,
   formatMtfAlignmentAlert,
-  formatRecommendationTelegram
+  formatRecommendationTelegram,
+  formatTrailingStopAlert,
+  formatTradeClosedAlert,
+  formatTradeErrorAlert
 };
