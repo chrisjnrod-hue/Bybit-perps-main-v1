@@ -342,6 +342,38 @@ async function prewarmTradingViewRatings(
   }
 }
 
+function attachTvRatingsToRoots(roots, tvRatingsBySymbol) {
+  if (!Array.isArray(roots)) {
+    return [];
+  }
+
+  const map = tvRatingsBySymbol instanceof Map ? tvRatingsBySymbol : null;
+
+  return roots.map((root) => {
+    if (!root?.symbol) {
+      return root;
+    }
+
+    const rating = map ? map.get(root.symbol) : null;
+    if (
+      rating?.available === true &&
+      Number.isFinite(Number(rating.score))
+    ) {
+      return {
+        ...root,
+        tvScore: Number(rating.score),
+        tvScorePercent: Number.isFinite(Number(rating.percent))
+          ? Number(rating.percent)
+          : null,
+        tvScoreLabel: rating.label || 'unrated',
+        tvScoreAvailable: true
+      };
+    }
+
+    return root;
+  });
+}
+
 function dailySignalKey(signal) {
   return `${signal.symbol}:${Number(signal.dailyCandleTime || 0)}`;
 }
@@ -1132,7 +1164,10 @@ async function flushLiveRootSummaryQueue() {
     return;
   }
 
-  const chunks = formatSummaryTelegramChunks(unseenRoots);
+  const tvRatingsBySymbol = await prewarmTradingViewRatings(unseenRoots);
+  const enrichedRoots = attachTvRatingsToRoots(unseenRoots, tvRatingsBySymbol);
+
+  const chunks = formatSummaryTelegramChunks(enrichedRoots);
   const batchKey = `live-root:${Date.now()}:${unseenRoots
     .map((root) => root.symbol)
     .join(',')}`;
@@ -2324,6 +2359,34 @@ function currentCriteriaRoots(roots) {
   return (roots || []).filter((root) => root.currentCriteriaMatched);
 }
 
+async function sendSummaryWithTvAndDispatch(
+  roots,
+  summary,
+  scanType,
+  { scanStartedAt } = {}
+) {
+  let tvRatingsBySymbol = new Map();
+
+  if (summary.length > 0) {
+    tvRatingsBySymbol = await prewarmTradingViewRatings(roots);
+    await sendRootSummary(
+      attachTvRatingsToRoots(summary, tvRatingsBySymbol),
+      scanType,
+      { scanStartedAt }
+    );
+  } else {
+    [, tvRatingsBySymbol] = await Promise.all([
+      sendRootSummary(summary, scanType, { scanStartedAt }),
+      prewarmTradingViewRatings(roots)
+    ]);
+  }
+
+  await dispatchRoots(roots, {
+    skipPrewarm: true,
+    tvRatingsBySymbol
+  });
+}
+
 async function runInitialScan(symbolList) {
   return runExclusiveBatchScan(async () => {
     const scanStartedAt = Date.now();
@@ -2340,14 +2403,8 @@ async function runInitialScan(symbolList) {
       });
     }
 
-    const [, tvRatingsBySymbol] = await Promise.all([
-      sendRootSummary(summary, 'startup', { scanStartedAt }),
-      prewarmTradingViewRatings(roots)
-    ]);
-
-    await dispatchRoots(roots, {
-      skipPrewarm: true,
-      tvRatingsBySymbol
+    await sendSummaryWithTvAndDispatch(roots, summary, 'startup', {
+      scanStartedAt
     });
   });
 }
@@ -2391,14 +2448,8 @@ async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
         });
       }
 
-      const [, tvRatingsBySymbol] = await Promise.all([
-        sendRootSummary(summary, 'daily-open', { scanStartedAt }),
-        prewarmTradingViewRatings(freshRoots)
-      ]);
-
-      await dispatchRoots(freshRoots, {
-        skipPrewarm: true,
-        tvRatingsBySymbol
+      await sendSummaryWithTvAndDispatch(freshRoots, summary, 'daily-open', {
+        scanStartedAt
       });
 
       console.log(
@@ -2427,15 +2478,12 @@ async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
 
         if (freshRetryRoots.length > 0) {
           const retrySummary = currentCriteriaRoots(freshRetryRoots);
-          const [, retryTvRatings] = await Promise.all([
-            sendRootSummary(retrySummary, 'daily-open', { scanStartedAt }),
-            prewarmTradingViewRatings(freshRetryRoots)
-          ]);
-
-          await dispatchRoots(freshRetryRoots, {
-            skipPrewarm: true,
-            tvRatingsBySymbol: retryTvRatings
-          });
+          await sendSummaryWithTvAndDispatch(
+            freshRetryRoots,
+            retrySummary,
+            'daily-open',
+            { scanStartedAt }
+          );
         }
 
         if (stillStaleSymbols.size > 0) {
@@ -2496,14 +2544,8 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
         });
       }
 
-      const [, tvRatingsBySymbol] = await Promise.all([
-        sendRootSummary(summary, 'boundary', { scanStartedAt }),
-        prewarmTradingViewRatings(roots)
-      ]);
-
-      await dispatchRoots(roots, {
-        skipPrewarm: true,
-        tvRatingsBySymbol
+      await sendSummaryWithTvAndDispatch(roots, summary, 'boundary', {
+        scanStartedAt
       });
 
       console.log(
@@ -2519,13 +2561,9 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
 }
 
 async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
-  if (
-    !startupReady ||
-    mtf5mScanRunning ||
-    batchScanRunning ||
-    boundaryScanRunning ||
-    dailyOpenScanRunning
-  ) {
+  // Runs in parallel with boundary scans so no 5m MTF alignment alert is missed.
+  // Still skips initial startup scan (!startupReady) and daily-open (00:00 UTC) scans.
+  if (!startupReady || mtf5mScanRunning || dailyOpenScanRunning) {
     return;
   }
 
@@ -2535,10 +2573,7 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
       ? Number(scheduledSlotMs)
       : Date.now();
 
-  if (
-    isTimestampOnDailyOpenSlot(slotMs) ||
-    isTimestampOnBoundarySlot(slotMs)
-  ) {
+  if (isTimestampOnDailyOpenSlot(slotMs)) {
     return;
   }
 
@@ -2568,6 +2603,9 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
       activeEntries,
       concurrency,
       async ([symbol, entry]) => {
+        if (dailyOpenScanRunning) {
+          return;
+        }
         try {
           await evaluateSymbol(symbol, {
             discoveredRoot: entry?.root
