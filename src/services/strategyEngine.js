@@ -41,7 +41,10 @@ const {
 } = require('./telegramFormatter');
 
 const { buildMarketData } = require('./marketData');
-const { getTradingViewRatingsBatch } = require('./tradingviewRating');
+const {
+  getTradingViewRatingsBatch,
+  getCachedTradingViewRatings
+} = require('./tradingviewRating');
 const { setupKeepAlive } = require('./keepalive');
 
 const TIMEFRAMES = ['5', '15', '60', '240', 'D'];
@@ -109,6 +112,10 @@ const LIVE_MTF_FRESH_GRACE_MS = Math.max(
 const TV_PREWARM_WAIT_MS = Math.max(
   500,
   Number(config.TV_PREWARM_WAIT_MS ?? 4000)
+);
+const TV_SUMMARY_WAIT_MS = Math.max(
+  TV_PREWARM_WAIT_MS,
+  Number(config.TV_SUMMARY_WAIT_MS ?? 15000)
 );
 const MTF_REFRESH_COOLDOWN_MS = Math.max(
   500,
@@ -304,7 +311,11 @@ async function prewarmTradingViewRatings(
   const uniqueSymbols = [
     ...new Set(
       roots
-        .map((root) => (typeof root === 'string' ? root : root?.symbol))
+        .map((root) =>
+          String(typeof root === 'string' ? root : root?.symbol || '')
+            .trim()
+            .toUpperCase()
+        )
         .filter(Boolean)
     )
   ];
@@ -317,18 +328,40 @@ async function prewarmTradingViewRatings(
   try {
     const batchPromise = Promise.resolve()
       .then(() => getTradingViewRatingsBatch(uniqueSymbols))
-      .then((res) => (res instanceof Map ? res : new Map()));
+      .then((res) => (res instanceof Map ? res : new Map()))
+      .catch((error) => {
+        console.warn(
+          '[strategyEngine] TradingView batch prewarm skipped:',
+          error.message
+        );
+        return new Map();
+      });
 
     if (!(timeoutMs > 0)) {
       return await batchPromise;
     }
 
+    const timeoutSymbol = Symbol('tv-prewarm-timeout');
     const timeoutPromise = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(new Map()), timeoutMs);
+      timer = setTimeout(() => resolve(timeoutSymbol), timeoutMs);
       timer.unref?.();
     });
 
-    return await Promise.race([batchPromise, timeoutPromise]);
+    const outcome = await Promise.race([batchPromise, timeoutPromise]);
+    if (outcome !== timeoutSymbol) {
+      return outcome;
+    }
+
+    // Preserve every rating already fetched into cache instead of dropping them all
+    const partial =
+      typeof getCachedTradingViewRatings === 'function'
+        ? getCachedTradingViewRatings(uniqueSymbols)
+        : new Map();
+    console.warn(
+      `[strategyEngine] TradingView batch prewarm hit ${timeoutMs}ms budget ` +
+        `(using ${partial.size}/${uniqueSymbols.length} cached rating(s) for summary).`
+    );
+    return partial;
   } catch (error) {
     console.warn(
       '[strategyEngine] TradingView batch prewarm skipped:',
@@ -350,11 +383,12 @@ function attachTvRatingsToRoots(roots, tvRatingsBySymbol) {
   const map = tvRatingsBySymbol instanceof Map ? tvRatingsBySymbol : null;
 
   return roots.map((root) => {
-    if (!root?.symbol) {
+    const cleanSymbol = String(root?.symbol || '').trim().toUpperCase();
+    if (!cleanSymbol) {
       return root;
     }
 
-    const rating = map ? map.get(root.symbol) : null;
+    const rating = map ? map.get(cleanSymbol) || map.get(root.symbol) : null;
     if (
       rating?.available === true &&
       Number.isFinite(Number(rating.score))
@@ -1164,7 +1198,9 @@ async function flushLiveRootSummaryQueue() {
     return;
   }
 
-  const tvRatingsBySymbol = await prewarmTradingViewRatings(unseenRoots);
+  const tvRatingsBySymbol = await prewarmTradingViewRatings(unseenRoots, {
+    timeoutMs: TV_SUMMARY_WAIT_MS
+  });
   const enrichedRoots = attachTvRatingsToRoots(unseenRoots, tvRatingsBySymbol);
 
   const chunks = formatSummaryTelegramChunks(enrichedRoots);
@@ -2368,7 +2404,22 @@ async function sendSummaryWithTvAndDispatch(
   let tvRatingsBySymbol = new Map();
 
   if (summary.length > 0) {
-    tvRatingsBySymbol = await prewarmTradingViewRatings(roots);
+    tvRatingsBySymbol = await prewarmTradingViewRatings(summary, {
+      timeoutMs: TV_SUMMARY_WAIT_MS
+    });
+    const summarySymbols = new Set(
+      summary.map((root) => String(root?.symbol || '').trim().toUpperCase())
+    );
+    const extraRoots = (roots || []).filter(
+      (root) =>
+        root?.symbol &&
+        !summarySymbols.has(String(root.symbol).trim().toUpperCase())
+    );
+    if (extraRoots.length > 0) {
+      void prewarmTradingViewRatings(extraRoots, {
+        timeoutMs: TV_PREWARM_WAIT_MS
+      });
+    }
     await sendRootSummary(
       attachTvRatingsToRoots(summary, tvRatingsBySymbol),
       scanType,
