@@ -1,6 +1,6 @@
 const config = require('../config');
 const { getMtfState, setMtfState } = require('../db');
-const { evaluateMtfAlignment } = require('./mtfAlignment');
+const { evaluateMtfAlignment, REQUIRED_MTF_TFS } = require('./mtfAlignment');
 const { sma } = require('./ma');
 const { macdSeries, macdHistogram } = require('./macd');
 const { calculateCustomRating } = require('./customRatingEngine');
@@ -20,6 +20,7 @@ const DEBUG_SYMBOLS = new Set([
 
 const lastMtfSnapshots = new Map();
 const tvRatingCacheBySymbol = new Map();
+const loggedSessionCapKeys = new Set();
 
 const EQUITY_CACHE_TTL_MS = Math.max(
   500,
@@ -36,6 +37,20 @@ let cachedEquity = {
   fetchedAt: 0,
   inFlight: null
 };
+
+function getMaxConsecutiveRootSignals1d() {
+  const raw = config.MAX_CONSECUTIVE_ROOT_SIGNALS_1D;
+  if (raw === undefined || raw === null || raw === '') {
+    return 2;
+  }
+
+  const configured = Number(raw);
+  if (!Number.isFinite(configured)) {
+    return 2;
+  }
+
+  return Math.max(0, Math.trunc(configured));
+}
 
 async function getCachedAccountEquity() {
   const now = Date.now();
@@ -640,16 +655,17 @@ async function evaluateSignal(
       ? cachedSnapshot
       : null;
 
+  const mtfInput = {};
+  for (const tf of REQUIRED_MTF_TFS) {
+    mtfInput[tf] = sortCandlesAsc(candlesByTf[tf] || []);
+  }
+
   const mtf = evaluateMtfAlignment(
-    {
-      '5': sortCandlesAsc(candlesByTf['5'] || []),
-      '15': sortCandlesAsc(candlesByTf['15'] || []),
-      '60': sortCandlesAsc(candlesByTf['60'] || []),
-      '240': sortCandlesAsc(candlesByTf['240'] || [])
-    },
+    mtfInput,
     previousSnapshot,
     {
-      tfArrivalSeq: options.tfArrivalSeq || {}
+      tfArrivalSeq: options.tfArrivalSeq || {},
+      mtfTimeframes: REQUIRED_MTF_TFS
     }
   );
 
@@ -681,10 +697,56 @@ async function evaluateSignal(
   const tvAvailable =
     tvRating?.available === true && Number.isFinite(numericTvScore);
 
-  const decision = mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
-
   const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
   const latestFlipTime = mtf.latestFlipCandleTime || null;
+
+  const maxTradeOpensPerRootSession = getMaxConsecutiveRootSignals1d();
+  const rawSessionCount = Number(options.sessionTradeOpenCount);
+  const sessionTradeOpenCount =
+    Number.isFinite(rawSessionCount) && rawSessionCount >= 0
+      ? Math.trunc(rawSessionCount)
+      : 0;
+  const isNewStrictMtfFlip =
+    mtf.alignmentFlip === true &&
+    Boolean(latestFlippedTf) &&
+    Number(latestFlipTime) > 0;
+  const sessionTradeCapReached =
+    maxTradeOpensPerRootSession > 0 &&
+    sessionTradeOpenCount >= maxTradeOpensPerRootSession;
+  const requiresNewMtfFlip = sessionTradeOpenCount > 0;
+  const blockedAwaitingNewFlip =
+    !sessionTradeCapReached && requiresNewMtfFlip && !isNewStrictMtfFlip;
+  const tradeBlockReason = sessionTradeCapReached
+    ? `trade-open count ${sessionTradeOpenCount} reached MAX_CONSECUTIVE_ROOT_SIGNALS_1D=${maxTradeOpensPerRootSession} for active 1D root session`
+    : blockedAwaitingNewFlip
+      ? 'awaiting a new MTF MACD histogram flip from previous closed red to current open positive'
+      : null;
+
+  if (
+    sessionTradeCapReached &&
+    mtf.aligned &&
+    liquidity.valid &&
+    isNewStrictMtfFlip
+  ) {
+    const logKey = `${symbol}:${dailyCandleTime}:${sessionTradeOpenCount}`;
+    if (!loggedSessionCapKeys.has(logKey)) {
+      if (loggedSessionCapKeys.size > 5000) {
+        loggedSessionCapKeys.clear();
+      }
+      loggedSessionCapKeys.add(logKey);
+      console.log(
+        `[signalManager] Trade entry blocked for ${symbol}: ${tradeBlockReason}`
+      );
+    }
+  }
+
+  const decision =
+    mtf.aligned &&
+    liquidity.valid &&
+    !sessionTradeCapReached &&
+    !blockedAwaitingNewFlip
+      ? 'accept'
+      : 'monitor';
 
   const signal = {
     symbol,
@@ -699,6 +761,14 @@ async function evaluateSignal(
     openAboveMa7: openAndPriceAboveMa7,
     priceAboveMa7:
       ma7 !== null && Number.isFinite(ma7) ? currentPrice > ma7 : false,
+
+    sessionTradeOpenCount,
+    maxTradeOpensPerRootSession,
+    maxConsecutiveRootSignals1d: maxTradeOpensPerRootSession,
+    sessionTradeCapReached,
+    requiresNewMtfFlip,
+    isNewStrictMtfFlip,
+    tradeBlockReason,
 
     customScore: customRating.score,
     customScoreLabel: customRating.label,
@@ -746,5 +816,6 @@ async function evaluateSignal(
 
 module.exports = {
   evaluateSignal,
-  detectDailyRootSignal
+  detectDailyRootSignal,
+  getMaxConsecutiveRootSignals1d
 };
