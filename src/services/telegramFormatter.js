@@ -277,7 +277,9 @@ function formatTradeExitReason(reason) {
     stop_loss_hit: 'Stop Loss Hit',
     close_below_14ma: 'Close Below 14MA',
     close_above_14ma: 'Close Above 14MA',
-    exchange_position_closed: 'Exchange Position Closed (SL/TP/Manual)'
+    exchange_position_closed: 'Exchange Position Closed (SL/TP/Manual)',
+    close_least_profitable_before_boundary:
+      'Pre-Boundary Slot Rotation (Least Profitable)'
   };
 
   if (labels[raw]) {
