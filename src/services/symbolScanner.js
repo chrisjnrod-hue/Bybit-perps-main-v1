@@ -1,3 +1,7 @@
+const config = require('../config');
+
+const DEFAULT_SYMBOL_FILTER_PATTERN = '^[A-Z0-9]+USDT(\\.P)?$';
+
 function normalizeSymbol(symbol) {
   return String(symbol || '').trim().toUpperCase();
 }
@@ -5,6 +9,20 @@ function normalizeSymbol(symbol) {
 function getBaseAsset(symbol) {
   return normalizeSymbol(symbol).replace(/USDT(?:\.P)?$/, '');
 }
+
+function compileSymbolFilter() {
+  const raw = String(config.SYMBOL_FILTER || DEFAULT_SYMBOL_FILTER_PATTERN).trim();
+  try {
+    return new RegExp(raw || DEFAULT_SYMBOL_FILTER_PATTERN);
+  } catch (err) {
+    console.warn(
+      `[symbolScanner] Invalid SYMBOL_FILTER regex "${raw}" (${err.message}); using default.`
+    );
+    return new RegExp(DEFAULT_SYMBOL_FILTER_PATTERN);
+  }
+}
+
+const symbolFilterRegex = compileSymbolFilter();
 
 const STABLECOIN_BASES = new Set([
   'DAI',
@@ -33,8 +51,8 @@ function filterUsdtPerpetualSymbols(symbols) {
 
       const symbol = normalizeSymbol(item.symbol);
 
-      // only linear USDT perpetuals
-      if (!/^[A-Z0-9]+USDT(?:\.P)?$/.test(symbol)) return false;
+      // Apply configured SYMBOL_FILTER regex (defaults to linear USDT perpetuals)
+      if (!symbolFilterRegex.test(symbol)) return false;
 
       const contractType = String(item.contractType || '').trim().toUpperCase();
       if (contractType && contractType !== 'LINEARPERPETUAL') {
