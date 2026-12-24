@@ -7,7 +7,10 @@ const {
   getOpenTradeBySymbol,
   countOpenTrades
 } = require('../db');
-const { evaluateTrailingStop } = require('./trailingStopEngine');
+const {
+  evaluateTrailingStop,
+  normalizeTimeframe
+} = require('./trailingStopEngine');
 const {
   evaluateAndSizeTrade,
   resolveBybitNetwork,
@@ -379,12 +382,13 @@ async function fetchExecutionPrice(symbol) {
   return Number(ticker?.markPrice || ticker?.lastPrice || 0);
 }
 
-async function fetchExecutionDailyCandles(symbol, limit = 30) {
+async function fetchExecutionCandles(symbol, timeframe = 'D', limit = 60) {
+  const interval = normalizeTimeframe(timeframe, 'D');
   const data = await bybitPublicGet('/v5/market/kline', {
     category: 'linear',
     symbol,
-    interval: 'D',
-    limit: String(Math.max(15, Math.min(200, Number(limit) || 30)))
+    interval,
+    limit: String(Math.max(15, Math.min(200, Number(limit) || 60)))
   });
 
   const rows = Array.isArray(data.result?.list) ? data.result.list : [];
@@ -399,6 +403,10 @@ async function fetchExecutionDailyCandles(symbol, limit = 30) {
     }))
     .filter((c) => Number.isFinite(c.open_time) && c.open_time > 0)
     .sort((a, b) => a.open_time - b.open_time);
+}
+
+async function fetchExecutionDailyCandles(symbol, limit = 30) {
+  return fetchExecutionCandles(symbol, 'D', limit);
 }
 
 async function getLivePosition(symbol, expectedSide = 'Buy') {
@@ -1064,7 +1072,12 @@ async function ensureTradeFromSignal(signal, plan) {
   }
 }
 
-async function updateTradeFromMarket(symbol, currentPrice, candles) {
+async function updateTradeFromMarket(
+  symbol,
+  currentPrice,
+  candles,
+  options = {}
+) {
   const trade = await getOpenTradeBySymbol(symbol);
   if (!trade || trade.status !== 'open') {
     return;
@@ -1075,8 +1088,27 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
   const liveOrdersEnabled = canExecuteLiveOrders();
   const env = getExecutionEnv();
 
+  const trailingTimeframe = normalizeTimeframe(
+    options.trailingTimeframe || config.TRAILING_STOP_TF || 'D',
+    'D'
+  );
+  const maTimeframe = normalizeTimeframe(
+    options.maTimeframe || config.TRAILING_MA_TF || trailingTimeframe,
+    trailingTimeframe
+  );
+  const trailingLookback = Math.max(1, Number(config.TRAILING_LOOKBACK || 3));
+  const hardMaPeriod = Math.max(1, Math.trunc(Number(config.TRAILING_MA_PERIOD || 14)));
+  const maExitMode =
+    String(config.TRAILING_MA_EXIT_MODE || 'close').trim().toLowerCase() ===
+    'price'
+      ? 'price'
+      : 'close';
+
   let effectivePrice = Number(currentPrice || 0);
-  let effectiveCandles = Array.isArray(candles) ? candles : [];
+  let effectiveTrailingCandles = Array.isArray(candles) ? candles : [];
+  let effectiveMaCandles = Array.isArray(options.maCandles)
+    ? options.maCandles
+    : effectiveTrailingCandles;
 
   // Reconcile exchange position periodically so native SL/TP fills on wicks
   // never leave stale open rows blocking MAX_OPEN_TRADES slots.
@@ -1130,13 +1162,24 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     }
   }
 
-  // On testnet with live execution enabled, fetch both mark/last price AND daily
-  // candles from the execution venue so mainnet feeds never falsely exit testnet trades.
+  // On testnet with live execution enabled, fetch both mark/last price AND
+  // configured trailing/MA candles from the execution venue so mainnet feeds
+  // never falsely exit testnet trades.
   if (liveOrdersEnabled && env.isTestnet) {
-    const [venuePriceRes, venueCandlesRes] = await Promise.allSettled([
-      fetchExecutionPrice(symbol),
-      fetchExecutionDailyCandles(symbol, 30)
-    ]);
+    const candleLimit = Math.max(
+      30,
+      hardMaPeriod + 10,
+      trailingLookback + 10
+    );
+    const sameTf = maTimeframe === trailingTimeframe;
+    const [venuePriceRes, venueTrailingRes, venueMaRes] =
+      await Promise.allSettled([
+        fetchExecutionPrice(symbol),
+        fetchExecutionCandles(symbol, trailingTimeframe, candleLimit),
+        sameTf
+          ? Promise.resolve(null)
+          : fetchExecutionCandles(symbol, maTimeframe, candleLimit)
+      ]);
 
     if (venuePriceRes.status === 'fulfilled' && venuePriceRes.value > 0) {
       effectivePrice = venuePriceRes.value;
@@ -1147,19 +1190,34 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     }
 
     if (
-      venueCandlesRes.status === 'fulfilled' &&
-      Array.isArray(venueCandlesRes.value) &&
-      venueCandlesRes.value.length >= 14
+      venueTrailingRes.status === 'fulfilled' &&
+      Array.isArray(venueTrailingRes.value) &&
+      venueTrailingRes.value.length > 0
     ) {
-      effectiveCandles = venueCandlesRes.value;
-    } else if (venueCandlesRes.status === 'rejected') {
+      effectiveTrailingCandles = venueTrailingRes.value;
+      if (sameTf) {
+        effectiveMaCandles = venueTrailingRes.value;
+      }
+    } else if (venueTrailingRes.status === 'rejected') {
       console.warn(
-        `[openTradeTracker] Could not fetch testnet daily candles for ${symbol}: ${venueCandlesRes.reason?.message}`
+        `[openTradeTracker] Could not fetch testnet ${trailingTimeframe} candles for ${symbol}: ${venueTrailingRes.reason?.message}`
       );
     }
-  }
 
-  const trailingLookback = Math.max(1, Number(config.TRAILING_LOOKBACK || 3));
+    if (!sameTf) {
+      if (
+        venueMaRes.status === 'fulfilled' &&
+        Array.isArray(venueMaRes.value) &&
+        venueMaRes.value.length > 0
+      ) {
+        effectiveMaCandles = venueMaRes.value;
+      } else if (venueMaRes.status === 'rejected') {
+        console.warn(
+          `[openTradeTracker] Could not fetch testnet ${maTimeframe} candles for ${symbol}: ${venueMaRes.reason?.message}`
+        );
+      }
+    }
+  }
 
   const result = evaluateTrailingStop({
     symbol,
@@ -1168,9 +1226,15 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     stopLoss: Number(trade.stop_loss || 0),
     takeProfit: Number(trade.take_profit || 0),
     currentPrice: effectivePrice,
-    candles: effectiveCandles,
+    candles: effectiveTrailingCandles,
+    trailingCandles: effectiveTrailingCandles,
+    maCandles: effectiveMaCandles,
+    trailingTimeframe,
+    maTimeframe,
     trailingLookback,
-    hardMaPeriod: 14
+    hardMaPeriod,
+    maExitMode,
+    openedAt: trade.opened_at || trade.created_at || null
   });
 
   const alertNetwork = liveOrdersEnabled ? env.network : 'paper';
