@@ -127,9 +127,22 @@ function buildTradePlan(signal, market, sizing = null) {
 
   const rawSlPct = Number(config.DEFAULT_SL_PERCENT || 1.5);
   const rawTpPct = Number(config.DEFAULT_TP_PERCENT || 3);
+  const rawSlippagePct = Number(config.SLIPPAGE_PERCENT ?? 0.1);
   const slPercent = Number.isFinite(rawSlPct) && rawSlPct > 0 ? rawSlPct : 1.5;
   const tpPercent = Number.isFinite(rawTpPct) && rawTpPct > 0 ? rawTpPct : 3;
+  const slippagePercent =
+    Number.isFinite(rawSlippagePct) && rawSlippagePct >= 0
+      ? rawSlippagePct
+      : 0.1;
   const leverage = Math.max(1, Number(config.DEFAULT_LEVERAGE || 1));
+
+  // Worst-case acceptable fill price based on configured SLIPPAGE_PERCENT
+  const maxSlippagePrice =
+    price > 0
+      ? side === 'short'
+        ? Number((price * (1 - slippagePercent / 100)).toFixed(8))
+        : Number((price * (1 + slippagePercent / 100)).toFixed(8))
+      : 0;
 
   // Compute actual SL/TP price levels (not dollar distances)
   const stopLossPrice =
@@ -157,6 +170,8 @@ function buildTradePlan(signal, market, sizing = null) {
     side,
     bybitSide,
     price,
+    slippagePercent,
+    maxSlippagePrice,
     stopLoss: Number(stopLossPrice.toFixed(8)),
     takeProfit: Number(takeProfitPrice.toFixed(8)),
     stopLossDistance: Number(((price * slPercent) / 100).toFixed(8)),
