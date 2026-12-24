@@ -1,6 +1,20 @@
+const config = require('../config');
 const { macdSeries, macdHistogram } = require('./macd');
 
-const REQUIRED_MTF_TFS = ['5', '15', '60', '240'];
+const DEFAULT_MTF_TFS = ['5', '15', '60', '240'];
+const ALLOWED_MTF_TFS = new Set(DEFAULT_MTF_TFS);
+
+function resolveRequiredMtfTfs() {
+  const configured = Array.isArray(config.MTF_TFS)
+    ? config.MTF_TFS.map((tf) => String(tf).trim()).filter((tf) =>
+        ALLOWED_MTF_TFS.has(tf)
+      )
+    : [];
+  const unique = [...new Set(configured)];
+  return unique.length > 0 ? unique : [...DEFAULT_MTF_TFS];
+}
+
+const REQUIRED_MTF_TFS = resolveRequiredMtfTfs();
 const TF_ORDER = {
   '5': 1,
   '15': 2,
@@ -216,6 +230,25 @@ function evaluateMtfAlignment(
   let latestFlippedBullish = null;
   let alignmentFlip = false;
 
+  const findUnseenStrictFlip = () => {
+    const freshStrictCandidates = sortFlipCandidates(
+      flippedBullish
+        .map((tf) => ({
+          timeframe: tf,
+          candleTime: flipCandleTimes[tf],
+          strictCandleFlip: true,
+          flipKey: `${tf}:${flipCandleTimes[tf]}`
+        }))
+        .filter(
+          (item) =>
+            item.candleTime !== null && !seenFlipKeys.has(item.flipKey)
+        ),
+      tfArrivalSeq
+    );
+
+    return freshStrictCandidates[0] || null;
+  };
+
   if (aligned) {
     if (previousSnapshot && !wasPreviouslyAligned) {
       // Monitored root: isolate strictly the TF(s) that just transitioned
@@ -247,6 +280,22 @@ function evaluateMtfAlignment(
           latestFlippedBullish = lastTransitioning;
           alignmentFlip = true;
         }
+      }
+
+      if (!latestFlippedBullish) {
+        const fallbackFresh = findUnseenStrictFlip();
+        if (fallbackFresh) {
+          latestFlippedBullish = fallbackFresh;
+          alignmentFlip = true;
+        }
+      }
+    } else if (previousSnapshot && wasPreviouslyAligned) {
+      // Already aligned on prior scan boundary: detect fresh unseen flip
+      // (prior closed candle red < 0, current candle open positive > 0).
+      const freshFlip = findUnseenStrictFlip();
+      if (freshFlip) {
+        latestFlippedBullish = freshFlip;
+        alignmentFlip = true;
       }
     } else if (!previousSnapshot) {
       // Initial 1D root discovery: show accurate last TF to flip bullish
