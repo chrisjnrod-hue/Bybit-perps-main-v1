@@ -1,12 +1,63 @@
+const config = require('../config');
 const { macdSeries, macdHistogram } = require('./macd');
 
-const REQUIRED_MTF_TFS = ['5', '15', '60', '240'];
+const DEFAULT_MTF_TFS = ['5', '15', '60', '240'];
 const TF_ORDER = {
+  '1': 0,
+  '3': 0.5,
   '5': 1,
   '15': 2,
+  '30': 2.5,
   '60': 3,
-  '240': 4
+  '120': 3.5,
+  '240': 4,
+  '360': 4.5,
+  '720': 4.8,
+  D: 5
 };
+
+function normalizeMtfTimeframe(tf) {
+  const raw = String(tf || '').trim().toUpperCase();
+  const aliases = {
+    '1': '1',
+    '1M': '1',
+    '3': '3',
+    '3M': '3',
+    '5': '5',
+    '5M': '5',
+    '15': '15',
+    '15M': '15',
+    '30': '30',
+    '30M': '30',
+    '60': '60',
+    '1H': '60',
+    '120': '120',
+    '2H': '120',
+    '240': '240',
+    '4H': '240',
+    '360': '360',
+    '6H': '360',
+    '720': '720',
+    '12H': '720',
+    D: 'D',
+    '1D': 'D',
+    '24H': 'D'
+  };
+  return aliases[raw] || null;
+}
+
+function resolveRequiredMtfTfs(rawList) {
+  const source = Array.isArray(rawList)
+    ? rawList
+    : typeof rawList === 'string' && rawList.trim()
+      ? rawList.split(',')
+      : DEFAULT_MTF_TFS;
+
+  const normalized = [...new Set(source.map(normalizeMtfTimeframe).filter(Boolean))];
+  return normalized.length > 0 ? normalized : [...DEFAULT_MTF_TFS];
+}
+
+const REQUIRED_MTF_TFS = resolveRequiredMtfTfs(config.MTF_TFS);
 
 function normalizeEpochMs(raw) {
   const num = Number(raw || 0);
@@ -138,6 +189,9 @@ function evaluateMtfAlignment(
   previousSnapshot = null,
   options = {}
 ) {
+  const activeMtfTfs = Array.isArray(options?.mtfTimeframes) && options.mtfTimeframes.length > 0
+    ? resolveRequiredMtfTfs(options.mtfTimeframes)
+    : REQUIRED_MTF_TFS;
   const tfArrivalSeq = options?.tfArrivalSeq || {};
   const sortedCandlesByTf = {};
   const values = {};
@@ -155,7 +209,7 @@ function evaluateMtfAlignment(
       : []
   );
 
-  for (const timeframe of REQUIRED_MTF_TFS) {
+  for (const timeframe of activeMtfTfs) {
     const candles = sortCandlesAsc(candlesByTf[timeframe]);
     sortedCandlesByTf[timeframe] = candles;
 
@@ -205,28 +259,28 @@ function evaluateMtfAlignment(
     }
   }
 
-  const bullishCount = REQUIRED_MTF_TFS.filter(
+  const bullishCount = activeMtfTfs.filter(
     (timeframe) => values[timeframe] === 'bullish'
   ).length;
 
-  const negativeCount = REQUIRED_MTF_TFS.filter(
+  const negativeCount = activeMtfTfs.filter(
     (timeframe) => values[timeframe] === 'negative'
   ).length;
 
-  const neutralCount = REQUIRED_MTF_TFS.filter(
+  const neutralCount = activeMtfTfs.filter(
     (timeframe) => values[timeframe] === 'neutral'
   ).length;
 
-  const aligned = bullishCount === REQUIRED_MTF_TFS.length;
+  const aligned = bullishCount === activeMtfTfs.length;
   const wasPreviouslyAligned = previousSnapshot?.aligned === true;
 
   let status = 'mixed';
 
   if (aligned) {
     status = 'bullish';
-  } else if (negativeCount === REQUIRED_MTF_TFS.length) {
+  } else if (negativeCount === activeMtfTfs.length) {
     status = 'negative';
-  } else if (neutralCount === REQUIRED_MTF_TFS.length) {
+  } else if (neutralCount === activeMtfTfs.length) {
     status = 'neutral';
   }
 
@@ -237,7 +291,7 @@ function evaluateMtfAlignment(
     if (previousSnapshot && !wasPreviouslyAligned) {
       // Monitored root: isolate strictly the TF(s) that just transitioned
       // from non-bullish to bullish to complete alignment.
-      const newlyBullishTfs = REQUIRED_MTF_TFS.filter(
+      const newlyBullishTfs = activeMtfTfs.filter(
         (tf) =>
           previousSnapshot.values?.[tf] !== 'bullish' &&
           values[tf] === 'bullish'
@@ -301,7 +355,7 @@ function evaluateMtfAlignment(
         alignmentFlip = !seenFlipKeys.has(latestFlippedBullish.flipKey);
       } else {
         const historicalCandidates = sortFlipCandidates(
-          REQUIRED_MTF_TFS.map((tf) => {
+          activeMtfTfs.map((tf) => {
             const flipTime = findMostRecentBullishFlip(
               sortedCandlesByTf[tf],
               histogramValues[tf],
