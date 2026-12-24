@@ -332,6 +332,27 @@ async function notificationWasSent(runKey) {
   return result.rowCount > 0;
 }
 
+async function countNotificationsByPrefix(prefix, symbol, dailyCandleTime) {
+  const cleanPrefix = String(prefix || '');
+  const cleanSymbol = String(symbol || '');
+  const candleTime = Number(dailyCandleTime || 0);
+  const exactKey = `${cleanPrefix}:${cleanSymbol}:${candleTime}`;
+  const likePattern = `${exactKey}:%`;
+
+  const result = await pool.query(
+    `
+    SELECT COUNT(*)::int AS count
+    FROM scan_runs
+    WHERE symbol = $1
+      AND daily_candle_time = $2
+      AND (run_key = $3 OR run_key LIKE $4)
+    `,
+    [cleanSymbol, candleTime, exactKey, likePattern]
+  );
+
+  return Number(result.rows[0]?.count || 0);
+}
+
 async function markNotificationSent(runKey, symbol, dailyCandleTime, reason) {
   await pool.query(
     `
@@ -408,6 +429,7 @@ module.exports = {
   setMtfState,
   recordMtfEvent,
   notificationWasSent,
+  countNotificationsByPrefix,
   markNotificationSent,
   purgeStaleCache
 };
