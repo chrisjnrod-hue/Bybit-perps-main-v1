@@ -603,11 +603,45 @@ async function placeBybitMarketEntry(symbol, plan) {
   }
 
   const orderBookRefPrice = Number(sizing.referencePrice || 0);
+  const planPrice = Number(plan.price || 0);
+  const maxSlippagePct = Math.max(
+    0,
+    Number(plan.slippagePercent ?? config.SLIPPAGE_PERCENT ?? 0.1)
+  );
+
+  // Guard against adverse entry drift exceeding configured SLIPPAGE_PERCENT
+  if (orderBookRefPrice > 0 && planPrice > 0 && maxSlippagePct > 0) {
+    const adverseSlippagePct =
+      bybitSide === 'Buy'
+        ? ((orderBookRefPrice - planPrice) / planPrice) * 100
+        : ((planPrice - orderBookRefPrice) / planPrice) * 100;
+
+    if (adverseSlippagePct > maxSlippagePct) {
+      const msg = `SLIPPAGE_EXCEEDED (${adverseSlippagePct.toFixed(4)}% > max ${maxSlippagePct}%)`;
+      console.warn(
+        `[openTradeTracker] Skipped ${env.network} order for ${symbol}: ${msg}`
+      );
+      void safeSendTradeAlert(
+        formatTradeErrorAlert({
+          symbol,
+          severity: 'skip',
+          stage: 'entry_order',
+          side: plan.side || 'long',
+          network: env.network,
+          message: msg,
+          entryPrice: orderBookRefPrice
+        }),
+        `trade-skip:${symbol}:SLIPPAGE_EXCEEDED`,
+        TRADE_SKIP_DEDUPE_TTL_MS
+      );
+      return null;
+    }
+  }
+
   const referencePrice =
     orderBookRefPrice > 0
       ? orderBookRefPrice
-      : (await fetchExecutionPrice(symbol).catch(() => 0)) ||
-        Number(plan.price || 0);
+      : (await fetchExecutionPrice(symbol).catch(() => 0)) || planPrice;
 
   if (!(referencePrice > 0)) {
     const err = new Error(`Invalid reference price for ${symbol}`);
@@ -905,6 +939,74 @@ async function markTradeClosedSafe(symbol, reason) {
     // Fallback if the open_trades table does not yet have a `reason` column
     await updateOpenTradeStatus(symbol, 'closed');
   }
+}
+
+async function closeTradeBySymbol(
+  symbol,
+  reason = 'close_least_profitable_before_boundary',
+  fallbackExitPrice = null
+) {
+  const trade = await getOpenTradeBySymbol(symbol);
+  if (!trade || trade.status !== 'open') {
+    return { closed: false, alreadyClosed: true };
+  }
+
+  const side = normalizeInternalSide(trade.side || 'long');
+  const liveOrdersEnabled = canExecuteLiveOrders();
+  const env = getExecutionEnv();
+  const alertNetwork = liveOrdersEnabled ? env.network : 'paper';
+
+  let closeRes = null;
+  if (liveOrdersEnabled) {
+    try {
+      closeRes = await closeBybitPosition(symbol, side, reason);
+    } catch (error) {
+      await safeSendTradeAlert(
+        formatTradeErrorAlert({
+          symbol,
+          severity: 'critical',
+          stage: 'close_order',
+          side,
+          network: env.network,
+          message: `Exit (${reason}) failed: ${error.message}`,
+          entryPrice: Number(trade.entry_price || 0),
+          stopLoss: Number(trade.stop_loss || 0),
+          takeProfit: Number(trade.take_profit || 0)
+        }),
+        `trade-close-err:${symbol}:${reason}`,
+        TRADE_ALERT_DEDUPE_TTL_MS
+      );
+      throw error;
+    }
+  }
+
+  const finalReason = closeRes?.alreadyClosed
+    ? 'exchange_position_closed'
+    : reason;
+
+  await markTradeClosedSafe(symbol, finalReason);
+  await safeSendTradeAlert(
+    formatTradeClosedAlert({
+      symbol,
+      side,
+      network: alertNetwork,
+      reason: finalReason,
+      entryPrice: Number(trade.entry_price || 0),
+      exitPrice: Number(fallbackExitPrice || 0) || null,
+      stopLoss: Number(trade.stop_loss || 0),
+      takeProfit: Number(trade.take_profit || 0),
+      qty: closeRes?.qty || null,
+      orderId: closeRes?.orderId || null
+    }),
+    `trade-closed:${symbol}:${trade.id || finalReason}:${closeRes?.orderId || 'rotation'}`,
+    TRADE_ALERT_DEDUPE_TTL_MS
+  );
+
+  return {
+    closed: true,
+    alreadyClosed: Boolean(closeRes?.alreadyClosed),
+    reason: finalReason
+  };
 }
 
 async function saveOpenTradeWithRetry(trade, isLiveOrder, executionMeta = null) {
@@ -1368,9 +1470,11 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
 module.exports = {
   ensureTradeFromSignal,
   updateTradeFromMarket,
+  closeTradeBySymbol,
   countOpenTrades,
   getExecutionEnv,
   canExecuteLiveOrders,
+  fetchExecutionPrice,
   fetchExecutionCandles,
   fetchExecutionDailyCandles
 };
