@@ -115,7 +115,7 @@ const TV_PREWARM_WAIT_MS = Math.max(
 );
 const TV_SUMMARY_WAIT_MS = Math.max(
   TV_PREWARM_WAIT_MS,
-  Number(config.TV_SUMMARY_WAIT_MS ?? 15000)
+  Number(config.TV_SUMMARY_WAIT_MS ?? 30000)
 );
 const MTF_REFRESH_COOLDOWN_MS = Math.max(
   500,
@@ -2395,6 +2395,23 @@ function currentCriteriaRoots(roots) {
   return (roots || []).filter((root) => root.currentCriteriaMatched);
 }
 
+async function filterUnseenSummaryRoots(summary) {
+  if (!Array.isArray(summary) || summary.length === 0) {
+    return [];
+  }
+
+  const keyed = summary.map((root) => ({
+    ...root,
+    summaryKey: rootSummaryKey(root)
+  }));
+
+  const sentFlags = await Promise.all(
+    keyed.map((root) => notificationWasSent(root.summaryKey))
+  );
+
+  return keyed.filter((_, idx) => !sentFlags[idx]);
+}
+
 async function sendSummaryWithTvAndDispatch(
   roots,
   summary,
@@ -2403,17 +2420,24 @@ async function sendSummaryWithTvAndDispatch(
 ) {
   let tvRatingsBySymbol = new Map();
 
-  if (summary.length > 0) {
-    tvRatingsBySymbol = await prewarmTradingViewRatings(summary, {
+  const tvSummaryTargets =
+    scanType === 'startup'
+      ? summary
+      : await filterUnseenSummaryRoots(summary);
+
+  if (tvSummaryTargets.length > 0) {
+    tvRatingsBySymbol = await prewarmTradingViewRatings(tvSummaryTargets, {
       timeoutMs: TV_SUMMARY_WAIT_MS
     });
-    const summarySymbols = new Set(
-      summary.map((root) => String(root?.symbol || '').trim().toUpperCase())
+    const targetSymbols = new Set(
+      tvSummaryTargets.map((root) =>
+        String(root?.symbol || '').trim().toUpperCase()
+      )
     );
     const extraRoots = (roots || []).filter(
       (root) =>
         root?.symbol &&
-        !summarySymbols.has(String(root.symbol).trim().toUpperCase())
+        !targetSymbols.has(String(root.symbol).trim().toUpperCase())
     );
     if (extraRoots.length > 0) {
       void prewarmTradingViewRatings(extraRoots, {
@@ -2639,11 +2663,14 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
 
   try {
     // Non-blocking warm-up so TradingView requests deduplicate in-flight
-    // without stalling fast MTF alignment checks for aligned symbols.
-    void prewarmTradingViewRatings(
-      activeEntries.map(([symbol]) => symbol),
-      { timeoutMs: TV_PREWARM_WAIT_MS }
-    );
+    // without stalling fast MTF alignment checks. Skip while a boundary scan
+    // is already prewarming TradingView for its summary batch.
+    if (!boundaryScanRunning) {
+      void prewarmTradingViewRatings(
+        activeEntries.map(([symbol]) => symbol),
+        { timeoutMs: TV_PREWARM_WAIT_MS }
+      );
+    }
 
     const concurrency = Math.max(
       1,
