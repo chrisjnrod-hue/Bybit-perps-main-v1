@@ -1,12 +1,64 @@
 const axios = require('axios');
 const config = require('../config');
 
-const baseURL = (config.BYBIT_REST_BASE || 'https://api.bybit.com').replace(/\/+$/, '');
+const DEFAULT_SYMBOL_FILTER_PATTERN = '^[A-Z0-9]+USDT(\\.P)?$';
 
-const client = axios.create({
-  baseURL,
-  timeout: Number(config.BYBIT_REST_TIMEOUT_MS || 7000)
-});
+function buildRestBaseUrls() {
+  const rawList = Array.isArray(config.BYBIT_REST_BASES)
+    ? config.BYBIT_REST_BASES
+    : typeof config.BYBIT_REST_BASES === 'string' && config.BYBIT_REST_BASES.trim()
+      ? config.BYBIT_REST_BASES.split(',')
+      : [];
+
+  const primary = String(
+    config.BYBIT_REST_BASE || config.BYBIT_API_URL || 'https://api.bybit.com'
+  ).trim();
+
+  const merged = [primary, ...rawList, 'https://api.bybit.com']
+    .map((u) => String(u || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  return [...new Set(merged)];
+}
+
+function compileSymbolFilter() {
+  const raw = String(config.SYMBOL_FILTER || DEFAULT_SYMBOL_FILTER_PATTERN).trim();
+  try {
+    return new RegExp(raw || DEFAULT_SYMBOL_FILTER_PATTERN);
+  } catch (err) {
+    console.warn(
+      `[bybitRest] Invalid SYMBOL_FILTER regex "${raw}" (${err.message}); using default.`
+    );
+    return new RegExp(DEFAULT_SYMBOL_FILTER_PATTERN);
+  }
+}
+
+const restBaseUrls = buildRestBaseUrls();
+const symbolFilterRegex = compileSymbolFilter();
+let activeBaseIndex = 0;
+
+function getClientForBase(baseURL) {
+  return axios.create({
+    baseURL,
+    timeout: Number(config.BYBIT_REST_TIMEOUT_MS || 7000)
+  });
+}
+
+const clientsByBase = new Map(
+  restBaseUrls.map((url) => [url, getClientForBase(url)])
+);
+
+function getActiveBaseUrl() {
+  return restBaseUrls[activeBaseIndex] || restBaseUrls[0];
+}
+
+function getActiveClient() {
+  const url = getActiveBaseUrl();
+  if (!clientsByBase.has(url)) {
+    clientsByBase.set(url, getClientForBase(url));
+  }
+  return clientsByBase.get(url);
+}
 
 const rateLimiter = {
   lastCallAt: 0,
@@ -45,42 +97,73 @@ function formatBybitError(err) {
   };
 }
 
+function shouldFailoverToNextBase(err) {
+  const status = err?.response?.status;
+  if (!status) {
+    return true; // network error / timeout / DNS failure
+  }
+  return status === 429 || status >= 500;
+}
+
 async function safeBybitRequest(fn, context = 'request', options = {}) {
   const { swallowHttpErrors = false } = options;
+  const totalBases = Math.max(1, restBaseUrls.length);
+  const startIndex = activeBaseIndex;
+  let lastErr = null;
 
-  try {
-    await waitForRateLimit();
-    return await fn();
-  } catch (err) {
-    const info = formatBybitError(err);
-    console.error('=== BYBIT FAILURE ===');
-    console.error('context:', context);
-    console.error('method:', info.method);
-    console.error('url:', info.url);
-    console.error('params:', JSON.stringify(info.params, null, 2));
-    console.error('status:', info.status);
-    console.error('statusText:', info.statusText);
-    console.error('retCode:', info.retCode);
-    console.error('retMsg:', info.retMsg);
-    console.error('rawData:', JSON.stringify(info.rawData, null, 2));
-    console.error('axios message:', info.message);
-    console.error('stack:', err?.stack);
-    console.error('====================');
+  for (let attempt = 0; attempt < totalBases; attempt += 1) {
+    const idx = (startIndex + attempt) % totalBases;
+    const baseURL = restBaseUrls[idx];
+    const activeClient = clientsByBase.get(baseURL) || getClientForBase(baseURL);
 
-    const status = err?.response?.status;
+    try {
+      await waitForRateLimit();
+      const result = await fn(activeClient, baseURL);
+      activeBaseIndex = idx;
+      return result;
+    } catch (err) {
+      lastErr = err;
+      const info = formatBybitError(err);
+      const status = err?.response?.status;
+      const hasMoreBases = attempt + 1 < totalBases;
 
-    if ([400, 402, 403, 404, 429].includes(status)) {
-      console.error(`[Bybit ${context}] HTTP ${status}: ${info.retMsg || info.message}`);
+      if (hasMoreBases && shouldFailoverToNextBase(err)) {
+        const nextUrl = restBaseUrls[(idx + 1) % totalBases];
+        console.warn(
+          `[Bybit ${context}] Failed on ${baseURL} (${status || info.message}); failing over to ${nextUrl}`
+        );
+        continue;
+      }
 
-      if (swallowHttpErrors) {
-        return null;
+      console.error('=== BYBIT FAILURE ===');
+      console.error('context:', context);
+      console.error('method:', info.method);
+      console.error('url:', info.url);
+      console.error('params:', JSON.stringify(info.params, null, 2));
+      console.error('status:', info.status);
+      console.error('statusText:', info.statusText);
+      console.error('retCode:', info.retCode);
+      console.error('retMsg:', info.retMsg);
+      console.error('rawData:', JSON.stringify(info.rawData, null, 2));
+      console.error('axios message:', info.message);
+      console.error('stack:', err?.stack);
+      console.error('====================');
+
+      if ([400, 402, 403, 404, 429].includes(status)) {
+        console.error(`[Bybit ${context}] HTTP ${status}: ${info.retMsg || info.message}`);
+
+        if (swallowHttpErrors) {
+          return null;
+        }
+
+        throw err;
       }
 
       throw err;
     }
-
-    throw err;
   }
+
+  throw lastErr;
 }
 
 function normalizeUsdtSymbol(symbol, contractType = 'LinearPerpetual') {
@@ -89,8 +172,8 @@ function normalizeUsdtSymbol(symbol, contractType = 'LinearPerpetual') {
   const s = String(symbol).trim().toUpperCase();
   if (!s) return null;
 
-  // ALLOW numeric prefixes like 10000NEXUSDT
-  if (!/^[A-Z0-9]+USDT(\.P)?$/.test(s)) return null;
+  // Apply configured SYMBOL_FILTER regex (defaults to linear USDT perpetuals)
+  if (!symbolFilterRegex.test(s)) return null;
 
   if (
     contractType &&
@@ -127,8 +210,8 @@ async function fetchAllSymbols() {
     };
 
     const res = await safeBybitRequest(
-      () =>
-        client.get('/v5/market/instruments-info', {
+      (c) =>
+        c.get('/v5/market/instruments-info', {
           params: requestParams
         }),
       'fetchAllSymbols',
@@ -169,8 +252,8 @@ async function fetchKlines(symbol, interval = 'D', limit = 200) {
 
   try {
     const res = await safeBybitRequest(
-      () =>
-        client.get('/v5/market/kline', {
+      (c) =>
+        c.get('/v5/market/kline', {
           params: {
             category: 'linear',
             symbol: cleanSymbol,
@@ -221,8 +304,8 @@ async function fetchKlines(symbol, interval = 'D', limit = 200) {
 
 async function fetchTicker(symbol) {
   const res = await safeBybitRequest(
-    () =>
-      client.get('/v5/market/tickers', {
+    (c) =>
+      c.get('/v5/market/tickers', {
         params: {
           category: 'linear',
           symbol: String(symbol).toUpperCase().trim()
@@ -241,8 +324,8 @@ async function fetchOrderBook(symbol, limit = 25) {
   const enforcedLimit = Math.min(50, Math.max(1, Number(limit)));
 
   const res = await safeBybitRequest(
-    () =>
-      client.get('/v5/market/orderbook', {
+    (c) =>
+      c.get('/v5/market/orderbook', {
         params: {
           category: 'linear',
           symbol: String(symbol).toUpperCase().trim(),
@@ -263,8 +346,8 @@ async function fetchOrderBook(symbol, limit = 25) {
 
 async function fetchFundingRate(symbol) {
   const res = await safeBybitRequest(
-    () =>
-      client.get('/v5/market/funding/history', {
+    (c) =>
+      c.get('/v5/market/funding/history', {
         params: {
           category: 'linear',
           symbol: String(symbol).toUpperCase().trim(),
@@ -287,7 +370,7 @@ function getSeedSymbols(symbols) {
     if (!item || !item.symbol) return false;
 
     const symbol = String(item.symbol).trim().toUpperCase();
-    return /[A-Z0-9]+USDT(\.P)?$/.test(symbol) && !/USDT[QHUZ0-9]/.test(symbol.slice(-6));
+    return symbolFilterRegex.test(symbol) && !/USDT[QHUZ0-9]/.test(symbol.slice(-6));
   });
 }
 
@@ -298,5 +381,8 @@ module.exports = {
   fetchOrderBook,
   fetchFundingRate,
   getSeedSymbols,
-  normalizeUsdtSymbol
+  normalizeUsdtSymbol,
+  getRestBaseUrls: () => [...restBaseUrls],
+  getActiveBaseUrl,
+  getActiveClient
 };
