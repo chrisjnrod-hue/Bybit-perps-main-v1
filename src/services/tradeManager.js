@@ -21,20 +21,6 @@ function getMaxAllowedSpreadPct() {
   return Number.isFinite(configured) && configured > 0 ? configured : 0.12;
 }
 
-function getMaxConsecutiveRootSignals1d() {
-  const raw = config.MAX_CONSECUTIVE_ROOT_SIGNALS_1D;
-  if (raw === undefined || raw === null || raw === '') {
-    return 2;
-  }
-
-  const configured = Number(raw);
-  if (!Number.isFinite(configured)) {
-    return 2;
-  }
-
-  return Math.max(0, Math.trunc(configured));
-}
-
 function normalizeTradeSide(side = 'long') {
   const s = String(side || 'long').trim().toLowerCase();
   if (s === 'short' || s === 'sell') return 'short';
@@ -46,57 +32,7 @@ function toBybitSide(side = 'long') {
 }
 
 function shouldOpenTrade(signal, market) {
-  if (!signal) {
-    return { open: false, reason: 'signal missing' };
-  }
-
-  const hasSignalMax =
-    signal.maxTradeOpensPerRootSession !== undefined &&
-    signal.maxTradeOpensPerRootSession !== null &&
-    signal.maxTradeOpensPerRootSession !== '';
-  const hasLegacyMax =
-    signal.maxConsecutiveRootSignals1d !== undefined &&
-    signal.maxConsecutiveRootSignals1d !== null &&
-    signal.maxConsecutiveRootSignals1d !== '';
-  const rawMax = hasSignalMax
-    ? signal.maxTradeOpensPerRootSession
-    : hasLegacyMax
-      ? signal.maxConsecutiveRootSignals1d
-      : null;
-  const maxTradeOpens =
-    rawMax !== null && Number.isFinite(Number(rawMax))
-      ? Math.max(0, Math.trunc(Number(rawMax)))
-      : getMaxConsecutiveRootSignals1d();
-  const sessionTradeOpenCount = Number(signal.sessionTradeOpenCount);
-
-  if (
-    signal.sessionTradeCapReached === true ||
-    (maxTradeOpens > 0 &&
-      Number.isFinite(sessionTradeOpenCount) &&
-      sessionTradeOpenCount >= maxTradeOpens)
-  ) {
-    return {
-      open: false,
-      reason:
-        signal.tradeBlockReason ||
-        `trade-open count ${sessionTradeOpenCount} reached max ${maxTradeOpens} for active 1D root session`
-    };
-  }
-
-  if (
-    Number.isFinite(sessionTradeOpenCount) &&
-    sessionTradeOpenCount > 0 &&
-    signal.isNewStrictMtfFlip === false
-  ) {
-    return {
-      open: false,
-      reason:
-        signal.tradeBlockReason ||
-        'awaiting a new MTF MACD histogram flip from previous closed red to current open positive'
-    };
-  }
-
-  if (signal.decision !== 'accept') {
+  if (!signal || signal.decision !== 'accept') {
     return { open: false, reason: 'signal not accepted' };
   }
 
@@ -132,22 +68,22 @@ function shouldOpenTrade(signal, market) {
   }
 
   const volume24hUsd = Number(market?.volume24hUsd || 0);
-  const spreadPct = Number(market?.spreadPct ?? 0.02);
+  const spreadPct = Number(market?.spreadPct);
   const topOfBookDepthUsd = Number(market?.topOfBookDepthUsd || 0);
   const maxSpreadPct = getMaxAllowedSpreadPct();
 
-  if (volume24hUsd <= 0) {
+  if (!Number.isFinite(volume24hUsd) || volume24hUsd <= 0) {
     return { open: false, reason: 'no volume' };
   }
 
-  if (!Number.isFinite(spreadPct) || spreadPct > maxSpreadPct) {
+  if (!Number.isFinite(spreadPct) || spreadPct < 0 || spreadPct > maxSpreadPct) {
     return {
       open: false,
       reason: `spread ${Number.isFinite(spreadPct) ? spreadPct.toFixed(4) : 'N/A'}% exceeds max ${maxSpreadPct}%`
     };
   }
 
-  if (topOfBookDepthUsd <= 0) {
+  if (!Number.isFinite(topOfBookDepthUsd) || topOfBookDepthUsd <= 0) {
     return { open: false, reason: 'depth too low' };
   }
 
@@ -182,16 +118,20 @@ function rankTradeCandidates(candidates = []) {
 }
 
 function buildTradePlan(signal, market, sizing = null) {
-  const price = Number(signal?.price || market?.lastPrice || 0);
-  const spreadPct = Number(market?.spreadPct ?? 0.02);
+  const rawPrice = Number(signal?.price || market?.lastPrice || 0);
+  const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0;
+  const rawSpread = Number(market?.spreadPct);
+  const spreadPct = Number.isFinite(rawSpread) && rawSpread >= 0 ? rawSpread : 0;
   const side = normalizeTradeSide(signal?.side || 'long');
   const bybitSide = toBybitSide(side);
 
-  const slPercent = Number(config.DEFAULT_SL_PERCENT || 1.5);
-  const tpPercent = Number(config.DEFAULT_TP_PERCENT || 3);
+  const rawSlPct = Number(config.DEFAULT_SL_PERCENT || 1.5);
+  const rawTpPct = Number(config.DEFAULT_TP_PERCENT || 3);
+  const slPercent = Number.isFinite(rawSlPct) && rawSlPct > 0 ? rawSlPct : 1.5;
+  const tpPercent = Number.isFinite(rawTpPct) && rawTpPct > 0 ? rawTpPct : 3;
   const leverage = Math.max(1, Number(config.DEFAULT_LEVERAGE || 1));
 
-  // Fixed: compute actual SL/TP prices (not dollar distances)
+  // Compute actual SL/TP price levels (not dollar distances)
   const stopLossPrice =
     price > 0
       ? side === 'short'
