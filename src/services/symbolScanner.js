@@ -1,6 +1,18 @@
 const config = require('../config');
 
-const DEFAULT_SYMBOL_FILTER_PATTERN = '^[A-Z0-9]+USDT(\\.P)?$';
+function buildSymbolFilterRegex() {
+  const pattern = String(config.SYMBOL_FILTER || '^[A-Z0-9]+USDT(\\.P)?$').trim();
+  try {
+    return new RegExp(pattern);
+  } catch (err) {
+    console.warn(
+      `[symbolScanner] Invalid SYMBOL_FILTER "${pattern}", falling back to default.`
+    );
+    return /^[A-Z0-9]+USDT(?:\.P)?$/;
+  }
+}
+
+const SYMBOL_FILTER_REGEX = buildSymbolFilterRegex();
 
 function normalizeSymbol(symbol) {
   return String(symbol || '').trim().toUpperCase();
@@ -9,20 +21,6 @@ function normalizeSymbol(symbol) {
 function getBaseAsset(symbol) {
   return normalizeSymbol(symbol).replace(/USDT(?:\.P)?$/, '');
 }
-
-function compileSymbolFilter() {
-  const raw = String(config.SYMBOL_FILTER || DEFAULT_SYMBOL_FILTER_PATTERN).trim();
-  try {
-    return new RegExp(raw || DEFAULT_SYMBOL_FILTER_PATTERN);
-  } catch (err) {
-    console.warn(
-      `[symbolScanner] Invalid SYMBOL_FILTER regex "${raw}" (${err.message}); using default.`
-    );
-    return new RegExp(DEFAULT_SYMBOL_FILTER_PATTERN);
-  }
-}
-
-const symbolFilterRegex = compileSymbolFilter();
 
 const STABLECOIN_BASES = new Set([
   'DAI',
@@ -51,8 +49,8 @@ function filterUsdtPerpetualSymbols(symbols) {
 
       const symbol = normalizeSymbol(item.symbol);
 
-      // Apply configured SYMBOL_FILTER regex (defaults to linear USDT perpetuals)
-      if (!symbolFilterRegex.test(symbol)) return false;
+      // only linear USDT perpetuals (respects SYMBOL_FILTER)
+      if (!SYMBOL_FILTER_REGEX.test(symbol)) return false;
 
       const contractType = String(item.contractType || '').trim().toUpperCase();
       if (contractType && contractType !== 'LINEARPERPETUAL') {
