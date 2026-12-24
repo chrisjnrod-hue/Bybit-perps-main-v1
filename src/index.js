@@ -5,6 +5,37 @@ const fs = require('fs');
 const path = require('path');
 
 const config = require('./config');
+
+function applyLogLevel(levelName) {
+  const raw = String(levelName || 'info').trim().toLowerCase();
+  const ranks = {
+    silent: 0,
+    none: 0,
+    off: 0,
+    error: 1,
+    warn: 2,
+    warning: 2,
+    info: 3,
+    log: 3,
+    debug: 4,
+    trace: 4
+  };
+  const activeRank = Object.prototype.hasOwnProperty.call(ranks, raw)
+    ? ranks[raw]
+    : 3;
+
+  const noop = () => {};
+  if (activeRank < 4) console.debug = noop;
+  if (activeRank < 3) {
+    console.log = noop;
+    console.info = noop;
+  }
+  if (activeRank < 2) console.warn = noop;
+  if (activeRank < 1) console.error = noop;
+}
+
+applyLogLevel(config.LOG_LEVEL);
+
 const debugRoutes = require('./routes/debug');
 const { bootstrapStrategy } = require('./services/strategyEngine');
 const { pool } = require('./db');
@@ -25,7 +56,8 @@ app.get('/health', (req, res) => {
   res.status(200).json({
     ok: true,
     useWs: Boolean(config.USE_WS),
-    port
+    port,
+    logLevel: String(config.LOG_LEVEL || 'info')
   });
 });
 
