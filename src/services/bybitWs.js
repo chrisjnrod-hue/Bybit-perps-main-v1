@@ -2,7 +2,13 @@ const WebSocket = require('ws');
 const EventEmitter = require('events');
 const config = require('../config');
 
-const MAX_SUBSCRIBE_ARGS_PER_MESSAGE = 30;
+function getSubscribeChunkSize() {
+  const configured = Number(config.WS_SUBSCRIBE_CHUNK ?? 30);
+  if (!Number.isFinite(configured) || configured <= 0) {
+    return 30;
+  }
+  return Math.max(1, Math.min(100, Math.trunc(configured)));
+}
 
 class BybitWS extends EventEmitter {
   constructor() {
@@ -85,7 +91,7 @@ class BybitWS extends EventEmitter {
     this.socket.on('close', (code, reason) => {
       this.connected = false;
       this.stopPing();
-      
+
       const uptime = Date.now() - this.connectionTimestamp;
       console.warn(`Bybit WS closed. Code: ${code}, Reason: ${reason || 'none'}, Uptime: ${uptime}ms`);
 
@@ -204,10 +210,12 @@ class BybitWS extends EventEmitter {
     const topics = Array.from(this.subscribedTopics);
     if (!topics.length) return;
 
-    for (let i = 0; i < topics.length; i += MAX_SUBSCRIBE_ARGS_PER_MESSAGE) {
+    const chunkSize = getSubscribeChunkSize();
+
+    for (let i = 0; i < topics.length; i += chunkSize) {
       if (!this.socket || this.socket.readyState !== WebSocket.OPEN) break;
 
-      const chunk = topics.slice(i, i + MAX_SUBSCRIBE_ARGS_PER_MESSAGE);
+      const chunk = topics.slice(i, i + chunkSize);
 
       try {
         this.socket.send(
@@ -217,7 +225,7 @@ class BybitWS extends EventEmitter {
             args: chunk
           })
         );
-        console.log(`[Bybit WS] Sent subscription batch (${chunk.length} topics)`);
+        console.log(`[Bybit WS] Sent subscription batch (${chunk.length} topics, chunk=${chunkSize})`);
 
         // Throttle subscription batches by 150ms to prevent rate limiting / drops
         await new Promise((resolve) => setTimeout(resolve, 150));
