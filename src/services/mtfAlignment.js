@@ -58,6 +58,21 @@ function getLastCandleOpen(candles) {
   return Number.isFinite(open) && open > 0 ? open : null;
 }
 
+function isPrevCandleClosedRed(candles) {
+  if (!Array.isArray(candles) || candles.length < 2) return false;
+  const prev = candles[candles.length - 2];
+  const prevOpen = Number(prev?.open ?? 0);
+  const prevClose = Number(prev?.close ?? 0);
+
+  return (
+    Number.isFinite(prevOpen) &&
+    Number.isFinite(prevClose) &&
+    prevOpen > 0 &&
+    prevClose > 0 &&
+    prevClose < prevOpen
+  );
+}
+
 function directionFromHistogram(histogram) {
   if (histogram === null) return 'neutral';
   if (histogram > 0) return 'bullish';
@@ -162,6 +177,7 @@ function evaluateMtfAlignment(
     const previousDirection = directionFromHistogram(previousHistogram);
     const lastCandleTime = getLastCandleTime(candles);
     const activeOpenPrice = getLastCandleOpen(candles);
+    const prevClosedRed = isPrevCandleClosedRed(candles);
 
     values[timeframe] = currentDirection;
     previousValues[timeframe] = previousDirection;
@@ -169,9 +185,10 @@ function evaluateMtfAlignment(
     previousHistogramValues[timeframe] = previousHistogram;
     candleTimes[timeframe] = lastCandleTime;
 
-    // Strict flip rule: prior closed candle had negative MACD histogram (< 0),
+    // Strict flip rule: prior candle closed red with negative MACD histogram (< 0),
     // and current candle at open price flipped positive (> 0).
     const strictCandleFlip =
+      prevClosedRed &&
       previousHistogram !== null &&
       previousHistogram < 0 &&
       currentHistogram !== null &&
@@ -228,14 +245,12 @@ function evaluateMtfAlignment(
 
       if (newlyBullishTfs.length > 0) {
         const transitioningCandidates = sortFlipCandidates(
-          newlyBullishTfs
-            .filter((tf) => candleTimes[tf] !== null)
-            .map((tf) => ({
-              timeframe: tf,
-              candleTime: candleTimes[tf],
-              strictCandleFlip: strictFlipByTf[tf],
-              flipKey: `${tf}:${candleTimes[tf]}`
-            })),
+          newlyBullishTfs.map((tf) => ({
+            timeframe: tf,
+            candleTime: candleTimes[tf],
+            strictCandleFlip: strictFlipByTf[tf],
+            flipKey: `${tf}:${candleTimes[tf]}`
+          })),
           tfArrivalSeq
         );
 
@@ -247,6 +262,27 @@ function evaluateMtfAlignment(
           latestFlippedBullish = lastTransitioning;
           alignmentFlip = true;
         }
+      }
+    } else if (previousSnapshot && wasPreviouslyAligned) {
+      // Same active session remained aligned across scans, but an MTF TF
+      // closed red with negative histogram between scans and flipped positive
+      // again on a new candle open. Emit that unseen strict flip so alerts
+      // and session-capped trade-open entries do not miss it.
+      const unseenStrictCandidates = sortFlipCandidates(
+        flippedBullish
+          .map((tf) => ({
+            timeframe: tf,
+            candleTime: flipCandleTimes[tf],
+            strictCandleFlip: true,
+            flipKey: `${tf}:${flipCandleTimes[tf]}`
+          }))
+          .filter((candidate) => !seenFlipKeys.has(candidate.flipKey)),
+        tfArrivalSeq
+      );
+
+      if (unseenStrictCandidates.length > 0) {
+        latestFlippedBullish = unseenStrictCandidates[0];
+        alignmentFlip = true;
       }
     } else if (!previousSnapshot) {
       // Initial 1D root discovery: show accurate last TF to flip bullish
