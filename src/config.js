@@ -54,6 +54,8 @@ const resolvedMinTvScore =
     ? envFloat('MIN_TV_SCORE', 0.49)
     : envFloat('MIN_TV_RATING', 0.49);
 
+const resolvedTrailingStopTf = envString('TRAILING_STOP_TF', 'D');
+
 module.exports = {
   BYBIT_REST_BASE: envString('BYBIT_REST_BASE', 'https://api.bybit.com'),
   BYBIT_API_URL: envString('BYBIT_API_URL', ''),
@@ -127,6 +129,10 @@ module.exports = {
   BREAK_EVEN_TRAILING: envBool('BREAK_EVEN_TRAILING', false),
   BREAK_EVEN_TRIGGER_PERCENT: envFloat('BREAK_EVEN_TRIGGER_PERCENT', 1),
   BREAK_EVEN_PERCENT: envFloat('BREAK_EVEN_PERCENT', 0.5),
+  TRAILING_STOP_TF: resolvedTrailingStopTf,
+  TRAILING_MA_TF: envString('TRAILING_MA_TF', resolvedTrailingStopTf),
+  TRAILING_MA_PERIOD: envInt('TRAILING_MA_PERIOD', 14),
+  TRAILING_MA_EXIT_MODE: envString('TRAILING_MA_EXIT_MODE', 'close'),
   TRAILING_LOOKBACK: envInt('TRAILING_LOOKBACK', 3),
   SYNC_TRADES_ON_INTRADAY_KLINE: envBool('SYNC_TRADES_ON_INTRADAY_KLINE', false),
   POSITION_RECONCILE_INTERVAL_MS: envInt('POSITION_RECONCILE_INTERVAL_MS', 15000),
