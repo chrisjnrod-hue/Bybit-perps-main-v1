@@ -1,9 +1,10 @@
 require('dotenv').config();
 
 const parseList = (value, fallback = []) => {
-  const source = value === undefined || value === null || value === ''
-    ? fallback
-    : String(value);
+  const source =
+    value === undefined || value === null || value === ''
+      ? fallback
+      : String(value);
 
   if (Array.isArray(source)) {
     return source.map(String).map((s) => s.trim()).filter(Boolean);
@@ -17,7 +18,9 @@ const parseList = (value, fallback = []) => {
 
 function envBool(name, defaultValue = false) {
   const raw = process.env[name];
-  if (typeof raw === 'undefined') return defaultValue;
+  if (typeof raw === 'undefined' || raw === null || String(raw).trim() === '') {
+    return defaultValue;
+  }
 
   const value = String(raw).trim().toLowerCase();
   return value === '1' || value === 'true' || value === 'yes' || value === 'on';
@@ -25,7 +28,9 @@ function envBool(name, defaultValue = false) {
 
 function envInt(name, defaultValue) {
   const raw = process.env[name];
-  if (typeof raw === 'undefined') return defaultValue;
+  if (typeof raw === 'undefined' || raw === null || String(raw).trim() === '') {
+    return defaultValue;
+  }
 
   const value = Number(raw);
   return Number.isFinite(value) ? Math.trunc(value) : defaultValue;
@@ -33,7 +38,9 @@ function envInt(name, defaultValue) {
 
 function envFloat(name, defaultValue) {
   const raw = process.env[name];
-  if (typeof raw === 'undefined') return defaultValue;
+  if (typeof raw === 'undefined' || raw === null || String(raw).trim() === '') {
+    return defaultValue;
+  }
 
   const value = Number(raw);
   return Number.isFinite(value) ? value : defaultValue;
@@ -41,8 +48,49 @@ function envFloat(name, defaultValue) {
 
 function envString(name, defaultValue) {
   const raw = process.env[name];
-  if (typeof raw === 'undefined' || raw === null || raw === '') return defaultValue;
-  return String(raw);
+  if (typeof raw === 'undefined' || raw === null || String(raw).trim() === '') {
+    return defaultValue;
+  }
+  return String(raw).trim();
+}
+
+function normalizeTimeframe(tf, fallback = 'D') {
+  const raw = String(tf ?? '').trim().toUpperCase();
+  if (!raw) return fallback;
+
+  const aliases = {
+    '5': '5',
+    '5M': '5',
+    '15': '15',
+    '15M': '15',
+    '60': '60',
+    '1H': '60',
+    '60M': '60',
+    '240': '240',
+    '4H': '240',
+    '240M': '240',
+    D: 'D',
+    '1D': 'D',
+    '24H': 'D'
+  };
+
+  return aliases[raw] || fallback;
+}
+
+function normalizeMtfList(value, fallback = ['5', '15', '60', '240']) {
+  const allowed = new Set(['5', '15', '60', '240']);
+  const parsed = parseList(value, fallback)
+    .map((tf) => normalizeTimeframe(tf, ''))
+    .filter((tf) => allowed.has(tf));
+
+  const unique = [...new Set(parsed)];
+  return unique.length > 0 ? unique : [...fallback];
+}
+
+function normalizeMaType(value, fallback = 'SMA') {
+  const raw = String(value ?? '').trim().toUpperCase();
+  if (raw === 'EMA' || raw === 'SMA') return raw;
+  return fallback;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -54,7 +102,7 @@ const resolvedMinTvScore =
     ? envFloat('MIN_TV_SCORE', 0.49)
     : envFloat('MIN_TV_RATING', 0.49);
 
-const resolvedTrailingStopTf = envString('TRAILING_STOP_TF', 'D');
+const resolvedDefaultEquity = envFloat('DEFAULT_ACCOUNT_EQUITY_USD', 10000);
 
 module.exports = {
   BYBIT_REST_BASE: envString('BYBIT_REST_BASE', 'https://api.bybit.com'),
@@ -75,7 +123,26 @@ module.exports = {
   USE_WS: envBool('USE_WS', true),
   ENABLE_BOUNDARY_SCAN: envBool('ENABLE_BOUNDARY_SCAN', true),
   ENABLE_DAILY_OPEN_SCAN: envBool('ENABLE_DAILY_OPEN_SCAN', true),
+  ENABLE_MTF_5M_SCAN: envBool('ENABLE_MTF_5M_SCAN', true),
+  BOUNDARY_SCAN_ALIGN_TO_CANDLE: envBool('BOUNDARY_SCAN_ALIGN_TO_CANDLE', false),
+  BOUNDARY_SETTLE_BUFFER_MS: envInt('BOUNDARY_SETTLE_BUFFER_MS', 1500),
+  MTF_5M_SETTLE_BUFFER_MS: envInt('MTF_5M_SETTLE_BUFFER_MS', 1200),
   DAILY_OPEN_SETTLE_BUFFER_MS: envInt('DAILY_OPEN_SETTLE_BUFFER_MS', 1000),
+  DAILY_OPEN_RETRY_DELAY_MS: envInt('DAILY_OPEN_RETRY_DELAY_MS', 2500),
+  DAILY_OPEN_HANDOFF_MS: envInt('DAILY_OPEN_HANDOFF_MS', 15000),
+  DAILY_DB_WRITE_INTERVAL_MS: envInt('DAILY_DB_WRITE_INTERVAL_MS', 5000),
+  EVALUATION_DEBOUNCE_MS: envInt('EVALUATION_DEBOUNCE_MS', 150),
+  IMMEDIATE_EVALUATION_DEBOUNCE_MS: envInt(
+    'IMMEDIATE_EVALUATION_DEBOUNCE_MS',
+    75
+  ),
+  NON_ROOT_MARKET_DEBOUNCE_MS: envInt('NON_ROOT_MARKET_DEBOUNCE_MS', 600),
+  TRADE_RANKING_WINDOW_MS: envInt('TRADE_RANKING_WINDOW_MS', 250),
+  LIVE_MTF_FRESH_GRACE_MS: envInt('LIVE_MTF_FRESH_GRACE_MS', 1200),
+  MTF_REFRESH_COOLDOWN_MS: envInt('MTF_REFRESH_COOLDOWN_MS', 3000),
+  DAILY_REFRESH_COOLDOWN_MS: envInt('DAILY_REFRESH_COOLDOWN_MS', 3000),
+  TV_PREWARM_WAIT_MS: envInt('TV_PREWARM_WAIT_MS', 4000),
+  TV_SUMMARY_WAIT_MS: envInt('TV_SUMMARY_WAIT_MS', 15000),
   SCAN_CONCURRENCY: envInt('SCAN_CONCURRENCY', 12),
   DISPATCH_CONCURRENCY: envInt('DISPATCH_CONCURRENCY', 6),
   TRADE_CONCURRENCY: envInt('TRADE_CONCURRENCY', 4),
@@ -107,12 +174,12 @@ module.exports = {
   ACCOUNT_EQUITY_CACHE_TTL_MS: envInt('ACCOUNT_EQUITY_CACHE_TTL_MS', 3000),
 
   SYMBOL_FILTER: envString('SYMBOL_FILTER', '^[A-Z0-9]+USDT(\\.P)?$'),
-  MTF_TFS: parseList(process.env.MTF_TFS, ['5', '15', '60', '240']),
+  MTF_TFS: normalizeMtfList(process.env.MTF_TFS, ['5', '15', '60', '240']),
 
-  DEFAULT_ACCOUNT_EQUITY_USD: envFloat('DEFAULT_ACCOUNT_EQUITY_USD', 10000),
+  DEFAULT_ACCOUNT_EQUITY_USD: resolvedDefaultEquity,
   FALLBACK_ACCOUNT_EQUITY_USD: envFloat(
     'FALLBACK_ACCOUNT_EQUITY_USD',
-    envFloat('DEFAULT_ACCOUNT_EQUITY_USD', 10000)
+    resolvedDefaultEquity
   ),
   TARGET_POSITION_FRAC: envFloat('TARGET_POSITION_FRAC', 0.01),
   MAX_OPEN_TRADES: envInt('MAX_OPEN_TRADES', 3),
@@ -129,11 +196,21 @@ module.exports = {
   BREAK_EVEN_TRAILING: envBool('BREAK_EVEN_TRAILING', false),
   BREAK_EVEN_TRIGGER_PERCENT: envFloat('BREAK_EVEN_TRIGGER_PERCENT', 1),
   BREAK_EVEN_PERCENT: envFloat('BREAK_EVEN_PERCENT', 0.5),
-  TRAILING_STOP_TF: resolvedTrailingStopTf,
-  TRAILING_MA_TF: envString('TRAILING_MA_TF', resolvedTrailingStopTf),
-  TRAILING_MA_PERIOD: envInt('TRAILING_MA_PERIOD', 14),
-  TRAILING_MA_EXIT_MODE: envString('TRAILING_MA_EXIT_MODE', 'close'),
   TRAILING_LOOKBACK: envInt('TRAILING_LOOKBACK', 3),
+  TRAILING_STOP_TIMEFRAME: normalizeTimeframe(
+    process.env.TRAILING_STOP_TIMEFRAME,
+    'D'
+  ),
+  TRAILING_STOP_MA_ENABLED: envBool('TRAILING_STOP_MA_ENABLED', true),
+  TRAILING_STOP_MA_PERIOD: Math.max(1, envInt('TRAILING_STOP_MA_PERIOD', 14)),
+  TRAILING_STOP_MA_TYPE: normalizeMaType(
+    process.env.TRAILING_STOP_MA_TYPE,
+    'SMA'
+  ),
+  TRAILING_STOP_MA_USE_CANDLE_CLOSE: envBool(
+    'TRAILING_STOP_MA_USE_CANDLE_CLOSE',
+    true
+  ),
   SYNC_TRADES_ON_INTRADAY_KLINE: envBool('SYNC_TRADES_ON_INTRADAY_KLINE', false),
   POSITION_RECONCILE_INTERVAL_MS: envInt('POSITION_RECONCILE_INTERVAL_MS', 15000),
   TRADE_SYNC_INTERVAL_MS: envInt('TRADE_SYNC_INTERVAL_MS', 60000),
@@ -164,6 +241,7 @@ module.exports = {
     'TRADINGVIEW_403_BACKOFF_MS',
     5 * 60 * 1000
   ),
+  TRADINGVIEW_BATCH_CHUNK_SIZE: envInt('TRADINGVIEW_BATCH_CHUNK_SIZE', 25),
   TV_RATING_CACHE_TTL_MS: envInt('TV_RATING_CACHE_TTL_MS', 60000),
 
   TELEGRAM_BOT_TOKEN: process.env.TELEGRAM_BOT_TOKEN || '',
