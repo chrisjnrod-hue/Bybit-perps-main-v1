@@ -800,8 +800,46 @@ async function placeBybitMarketEntry(symbol, plan) {
   const filledQty = fill.size || qtyNum;
   const filledPrice = fill.avgPrice || referencePrice;
 
+  const maxSlippagePct = Number(
+    process.env.SLIPPAGE_PERCENT ?? config.SLIPPAGE_PERCENT ?? 0.1
+  );
+  const realizedSlippagePct =
+    referencePrice > 0
+      ? Math.max(
+          0,
+          bybitSide === 'Buy'
+            ? ((filledPrice - referencePrice) / referencePrice) * 100
+            : ((referencePrice - filledPrice) / referencePrice) * 100
+        )
+      : 0;
+
+  if (
+    Number.isFinite(maxSlippagePct) &&
+    maxSlippagePct > 0 &&
+    realizedSlippagePct > maxSlippagePct
+  ) {
+    const slipMsg = `Realized entry slippage ${realizedSlippagePct.toFixed(4)}% exceeded SLIPPAGE_PERCENT=${maxSlippagePct}% (ref=${referencePrice}, fill=${filledPrice})`;
+    console.warn(`[openTradeTracker] ${symbol}: ${slipMsg}`);
+    void safeSendTradeAlert(
+      formatTradeErrorAlert({
+        symbol,
+        severity: 'warn',
+        stage: 'entry_slippage',
+        side: plan.side || 'long',
+        network: env.network,
+        message: slipMsg,
+        entryPrice: filledPrice,
+        stopLoss: slNum,
+        takeProfit: tpValid ? tpNum : null,
+        orderId: res.result?.orderId || null
+      }),
+      `trade-slip:${symbol}:${res.result?.orderId || Date.now()}`,
+      TRADE_ALERT_DEDUPE_TTL_MS
+    );
+  }
+
   console.log(
-    `[openTradeTracker] Opened ${env.network} ${bybitSide} ${filledQty} ${symbol} @ ${filledPrice} (orderId=${res.result?.orderId || 'n/a'}, SL=${roundedSl}, TP=${tpValid ? roundedTp : 'none'}, posIdx=${fill.positionIdx ?? orderBody.positionIdx})`
+    `[openTradeTracker] Opened ${env.network} ${bybitSide} ${filledQty} ${symbol} @ ${filledPrice} (slip=${realizedSlippagePct.toFixed(4)}%, orderId=${res.result?.orderId || 'n/a'}, SL=${roundedSl}, TP=${tpValid ? roundedTp : 'none'}, posIdx=${fill.positionIdx ?? orderBody.positionIdx})`
   );
 
   return {
@@ -811,6 +849,7 @@ async function placeBybitMarketEntry(symbol, plan) {
     stopLoss: slNum,
     takeProfit: tpValid ? tpNum : tpPrice,
     referencePrice: filledPrice,
+    realizedSlippagePct: Number(realizedSlippagePct.toFixed(4)),
     network: env.network
   };
 }
@@ -1234,6 +1273,11 @@ async function updateTradeFromMarket(
     trailingLookback,
     hardMaPeriod,
     maExitMode,
+    breakEvenMode: config.BREAK_EVEN_MODE ?? 'off',
+    breakEvenActive: config.BREAK_EVEN_ACTIVE === true,
+    breakEvenTrailing: config.BREAK_EVEN_TRAILING === true,
+    breakEvenTriggerPercent: Number(config.BREAK_EVEN_TRIGGER_PERCENT ?? 1),
+    breakEvenPercent: Number(config.BREAK_EVEN_PERCENT ?? 0.5),
     openedAt: trade.opened_at || trade.created_at || null
   });
 
@@ -1387,9 +1431,135 @@ async function updateTradeFromMarket(
   }
 }
 
+async function closeLeastProfitableTrade({
+  reason = 'close_least_profitable_pre_boundary',
+  priceMap = null
+} = {}) {
+  const trades = await listOpenTrades();
+  if (!Array.isArray(trades) || trades.length === 0) {
+    return { closed: false, reason: 'no_open_trades' };
+  }
+
+  const liveOrdersEnabled = canExecuteLiveOrders();
+  const env = getExecutionEnv();
+  const maxOpenTrades = Math.max(1, Number(config.MAX_OPEN_TRADES || 3));
+
+  const scored = [];
+  for (const trade of trades) {
+    const symbol = trade?.symbol;
+    if (!symbol) continue;
+
+    const side = normalizeInternalSide(trade.side || 'long');
+    const bybitSide = toBybitSide(side);
+    const entryPrice = Number(trade.entry_price || 0);
+    let currentPrice = Number(priceMap?.get?.(symbol) ?? priceMap?.[symbol] ?? 0);
+    let pnlPct = null;
+
+    if (liveOrdersEnabled) {
+      try {
+        const livePos = await getLivePosition(symbol, bybitSide);
+        if (livePos) {
+          const markPrice = Number(livePos.markPrice || livePos.avgPrice || 0);
+          if (markPrice > 0) currentPrice = markPrice;
+          const posEntry = Number(livePos.avgPrice || entryPrice || 0);
+          const posSize = Number(livePos.size || 0);
+          const unrealisedPnl = Number(livePos.unrealisedPnl);
+          if (Number.isFinite(unrealisedPnl) && posEntry > 0 && posSize > 0) {
+            pnlPct = (unrealisedPnl / (posEntry * posSize)) * 100;
+          }
+        }
+      } catch (error) {
+        console.warn(
+          `[openTradeTracker] closeLeastProfitableTrade live position check failed for ${symbol}: ${error.message}`
+        );
+      }
+    }
+
+    if (!(currentPrice > 0)) {
+      currentPrice = await fetchExecutionPrice(symbol).catch(() => entryPrice);
+    }
+
+    if (pnlPct === null && entryPrice > 0 && currentPrice > 0) {
+      pnlPct =
+        side === 'short'
+          ? ((entryPrice - currentPrice) / entryPrice) * 100
+          : ((currentPrice - entryPrice) / entryPrice) * 100;
+    }
+
+    if (pnlPct !== null && Number.isFinite(pnlPct)) {
+      scored.push({
+        trade,
+        symbol,
+        side,
+        entryPrice,
+        currentPrice,
+        pnlPct,
+        createdAtMs: Date.parse(trade.created_at || trade.opened_at || 0) || 0
+      });
+    }
+  }
+
+  if (scored.length === 0) {
+    return { closed: false, reason: 'no_pnl_data' };
+  }
+
+  scored.sort((a, b) => {
+    if (a.pnlPct !== b.pnlPct) return a.pnlPct - b.pnlPct;
+    return a.createdAtMs - b.createdAtMs;
+  });
+
+  const worst = scored[0];
+  const shouldClose = trades.length >= maxOpenTrades || worst.pnlPct < 0;
+  if (!shouldClose) {
+    return {
+      closed: false,
+      reason: 'not_full_and_all_profitable',
+      worstSymbol: worst.symbol,
+      worstPnlPct: Number(worst.pnlPct.toFixed(4))
+    };
+  }
+
+  let closeRes = null;
+  if (liveOrdersEnabled) {
+    closeRes = await closeBybitPosition(worst.symbol, worst.side, reason);
+  }
+
+  const finalReason = closeRes?.alreadyClosed ? 'exchange_position_closed' : reason;
+  await markTradeClosedSafe(worst.symbol, finalReason);
+
+  await safeSendTradeAlert(
+    formatTradeClosedAlert({
+      symbol: worst.symbol,
+      side: worst.side,
+      network: liveOrdersEnabled ? env.network : 'paper',
+      reason: finalReason,
+      entryPrice: worst.entryPrice,
+      exitPrice: worst.currentPrice,
+      stopLoss: Number(worst.trade.stop_loss || 0),
+      takeProfit: Number(worst.trade.take_profit || 0),
+      qty: closeRes?.qty || null,
+      orderId: closeRes?.orderId || null
+    }),
+    `trade-closed:${worst.symbol}:${worst.trade.id || finalReason}:${closeRes?.orderId || 'least-prof'}`,
+    TRADE_ALERT_DEDUPE_TTL_MS
+  );
+
+  console.log(
+    `[openTradeTracker] Closed least profitable trade ${worst.symbol} (${worst.pnlPct.toFixed(2)}%) reason=${finalReason}`
+  );
+
+  return {
+    closed: true,
+    symbol: worst.symbol,
+    pnlPct: Number(worst.pnlPct.toFixed(4)),
+    reason: finalReason
+  };
+}
+
 module.exports = {
   ensureTradeFromSignal,
   updateTradeFromMarket,
+  closeLeastProfitableTrade,
   countOpenTrades,
   getExecutionEnv,
   canExecuteLiveOrders
