@@ -125,6 +125,20 @@ function get14Ma(candles) {
   return getMa(candles, 14);
 }
 
+function normalizeBreakEvenMode(mode = 'off') {
+  const raw = String(mode || 'off').trim().toLowerCase();
+  if (raw === 'active' || raw === 'on' || raw === 'fixed' || raw === 'static') {
+    return 'active';
+  }
+  if (raw === 'trailing' || raw === 'trail') {
+    return 'trailing';
+  }
+  if (raw === 'both' || raw === 'auto') {
+    return 'both';
+  }
+  return 'off';
+}
+
 function evaluateTrailingStop({
   symbol,
   side = 'long',
@@ -140,6 +154,11 @@ function evaluateTrailingStop({
   trailingLookback = 3,
   hardMaPeriod = 14,
   maExitMode = 'close',
+  breakEvenMode = 'off',
+  breakEvenActive = false,
+  breakEvenTrailing = false,
+  breakEvenTriggerPercent = 1,
+  breakEvenPercent = 0.5,
   openedAt = null,
   nowMs = Date.now()
 }) {
@@ -154,6 +173,18 @@ function evaluateTrailingStop({
   const exitMode = normalizeMaExitMode(maExitMode);
   const openedAtMs = toEpochMs(openedAt);
 
+  const beMode = normalizeBreakEvenMode(breakEvenMode);
+  const beActiveEnabled =
+    beMode === 'active' || beMode === 'both' || breakEvenActive === true;
+  const beTrailingEnabled =
+    beMode === 'trailing' || beMode === 'both' || breakEvenTrailing === true;
+  const rawBeTrigger = Number(breakEvenTriggerPercent);
+  const beTriggerPct =
+    Number.isFinite(rawBeTrigger) && rawBeTrigger >= 0 ? rawBeTrigger : 1;
+  const rawBeOffset = Number(breakEvenPercent);
+  const beOffsetPct =
+    Number.isFinite(rawBeOffset) && rawBeOffset >= 0 ? rawBeOffset : 0.5;
+
   if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(entry) || entry <= 0) {
     return {
       stopLoss: currentStop || stopLoss,
@@ -166,6 +197,8 @@ function evaluateTrailingStop({
   let nextStop =
     Number.isFinite(currentStop) && currentStop > 0 ? currentStop : entry;
   let stopUpdated = false;
+  let breakEvenTriggered = false;
+  let stopReason = null;
 
   const rawTrailingCandles = Array.isArray(trailingCandles)
     ? trailingCandles
@@ -206,7 +239,8 @@ function evaluateTrailingStop({
         trailingTimeframe: normalizedTrailingTf,
         maTimeframe: normalizedMaTf,
         maPeriod: safeMaPeriod,
-        maExitMode: exitMode
+        maExitMode: exitMode,
+        breakEvenTriggered: false
       };
     }
 
@@ -219,8 +253,34 @@ function evaluateTrailingStop({
         trailingTimeframe: normalizedTrailingTf,
         maTimeframe: normalizedMaTf,
         maPeriod: safeMaPeriod,
-        maExitMode: exitMode
+        maExitMode: exitMode,
+        breakEvenTriggered: false
       };
+    }
+
+    const profitPct = ((price - entry) / entry) * 100;
+    if ((beActiveEnabled || beTrailingEnabled) && profitPct >= beTriggerPct) {
+      const beStop = entry * (1 + beOffsetPct / 100);
+      if (Number.isFinite(beStop) && beStop > nextStop && beStop < price) {
+        nextStop = beStop;
+        stopUpdated = true;
+        breakEvenTriggered = true;
+        stopReason = 'break_even';
+      }
+
+      if (beTrailingEnabled && beTriggerPct > 0) {
+        const beTrailStop = Math.max(beStop, price * (1 - beTriggerPct / 100));
+        if (
+          Number.isFinite(beTrailStop) &&
+          beTrailStop > nextStop &&
+          beTrailStop < price
+        ) {
+          nextStop = beTrailStop;
+          stopUpdated = true;
+          breakEvenTriggered = true;
+          stopReason = 'break_even_trailing';
+        }
+      }
     }
 
     const lowerLow = getLowerLow(swingCandles, trailingLookback);
@@ -235,6 +295,7 @@ function evaluateTrailingStop({
     ) {
       nextStop = potentialTrailing;
       stopUpdated = true;
+      stopReason = 'trailing_stop';
     }
 
     const maExitTriggered =
@@ -257,7 +318,8 @@ function evaluateTrailingStop({
         maTimeframe: normalizedMaTf,
         maPeriod: safeMaPeriod,
         maExitMode: exitMode,
-        maValue
+        maValue,
+        breakEvenTriggered
       };
     }
   }
@@ -272,7 +334,8 @@ function evaluateTrailingStop({
         trailingTimeframe: normalizedTrailingTf,
         maTimeframe: normalizedMaTf,
         maPeriod: safeMaPeriod,
-        maExitMode: exitMode
+        maExitMode: exitMode,
+        breakEvenTriggered: false
       };
     }
 
@@ -285,8 +348,34 @@ function evaluateTrailingStop({
         trailingTimeframe: normalizedTrailingTf,
         maTimeframe: normalizedMaTf,
         maPeriod: safeMaPeriod,
-        maExitMode: exitMode
+        maExitMode: exitMode,
+        breakEvenTriggered: false
       };
+    }
+
+    const profitPct = ((entry - price) / entry) * 100;
+    if ((beActiveEnabled || beTrailingEnabled) && profitPct >= beTriggerPct) {
+      const beStop = entry * (1 - beOffsetPct / 100);
+      if (Number.isFinite(beStop) && beStop < nextStop && beStop > price) {
+        nextStop = beStop;
+        stopUpdated = true;
+        breakEvenTriggered = true;
+        stopReason = 'break_even';
+      }
+
+      if (beTrailingEnabled && beTriggerPct > 0) {
+        const beTrailStop = Math.min(beStop, price * (1 + beTriggerPct / 100));
+        if (
+          Number.isFinite(beTrailStop) &&
+          beTrailStop < nextStop &&
+          beTrailStop > price
+        ) {
+          nextStop = beTrailStop;
+          stopUpdated = true;
+          breakEvenTriggered = true;
+          stopReason = 'break_even_trailing';
+        }
+      }
     }
 
     const higherHigh = getHigherHigh(swingCandles, trailingLookback);
@@ -301,6 +390,7 @@ function evaluateTrailingStop({
     ) {
       nextStop = potentialTrailing;
       stopUpdated = true;
+      stopReason = 'trailing_stop';
     }
 
     const maExitTriggered =
@@ -323,7 +413,8 @@ function evaluateTrailingStop({
         maTimeframe: normalizedMaTf,
         maPeriod: safeMaPeriod,
         maExitMode: exitMode,
-        maValue
+        maValue,
+        breakEvenTriggered
       };
     }
   }
@@ -332,17 +423,20 @@ function evaluateTrailingStop({
     stopLoss: nextStop,
     stopUpdated,
     shouldExit: false,
-    reason: 'trail',
+    reason: stopReason || 'trail',
     trailingTimeframe: normalizedTrailingTf,
     maTimeframe: normalizedMaTf,
     maPeriod: safeMaPeriod,
     maExitMode: exitMode,
-    maValue
+    maValue,
+    breakEvenTriggered,
+    breakEvenMode: beMode
   };
 }
 
 module.exports = {
   normalizeTimeframe,
+  normalizeBreakEvenMode,
   getClosedCandles,
   getLowerLow,
   getHigherHigh,
