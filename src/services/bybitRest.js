@@ -1,16 +1,28 @@
 const axios = require('axios');
 const config = require('../config');
 
-const baseURL = (
-  config.BYBIT_REST_BASE ||
-  config.BYBIT_API_URL ||
-  'https://api.bybit.com'
-).replace(/\/+$/, '');
+function resolveRestBaseUrls() {
+  const candidates = [
+    config.BYBIT_REST_BASE,
+    config.BYBIT_API_URL,
+    ...(Array.isArray(config.BYBIT_REST_BASES) ? config.BYBIT_REST_BASES : []),
+    'https://api.bybit.com'
+  ]
+    .map((url) => String(url || '').trim().replace(/\/+$/, ''))
+    .filter(Boolean);
 
-const client = axios.create({
-  baseURL,
-  timeout: Number(config.BYBIT_REST_TIMEOUT_MS || 7000)
-});
+  return [...new Set(candidates)];
+}
+
+const REST_BASE_URLS = resolveRestBaseUrls();
+const timeoutMs = Number(config.BYBIT_REST_TIMEOUT_MS || 7000);
+const clients = REST_BASE_URLS.map((url) =>
+  axios.create({
+    baseURL: url,
+    timeout: timeoutMs
+  })
+);
+let activeClientIndex = 0;
 
 const rateLimiter = {
   lastCallAt: 0,
@@ -63,42 +75,73 @@ function formatBybitError(err) {
   };
 }
 
+function shouldFailoverError(err) {
+  const status = err?.response?.status;
+  if (!status) return true; // network/timeout error
+  return status === 429 || status >= 500;
+}
+
 async function safeBybitRequest(fn, context = 'request', options = {}) {
   const { swallowHttpErrors = false } = options;
+  let lastError = null;
 
-  try {
-    await waitForRateLimit();
-    return await fn();
-  } catch (err) {
-    const info = formatBybitError(err);
-    console.error('=== BYBIT FAILURE ===');
-    console.error('context:', context);
-    console.error('method:', info.method);
-    console.error('url:', info.url);
-    console.error('params:', JSON.stringify(info.params, null, 2));
-    console.error('status:', info.status);
-    console.error('statusText:', info.statusText);
-    console.error('retCode:', info.retCode);
-    console.error('retMsg:', info.retMsg);
-    console.error('rawData:', JSON.stringify(info.rawData, null, 2));
-    console.error('axios message:', info.message);
-    console.error('stack:', err?.stack);
-    console.error('====================');
+  for (let offset = 0; offset < clients.length; offset += 1) {
+    const idx = (activeClientIndex + offset) % clients.length;
+    const activeClient = clients[idx];
 
-    const status = err?.response?.status;
+    try {
+      await waitForRateLimit();
+      const result = await fn(activeClient);
+      if (idx !== activeClientIndex) {
+        activeClientIndex = idx;
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      const canRetryNextBase =
+        offset < clients.length - 1 && shouldFailoverError(err);
 
-    if ([400, 402, 403, 404, 429].includes(status)) {
-      console.error(`[Bybit ${context}] HTTP ${status}: ${info.retMsg || info.message}`);
+      if (canRetryNextBase) {
+        console.warn(
+          `[Bybit ${context}] Failing over from ${REST_BASE_URLS[idx]} to next BYBIT_REST_BASES endpoint (${err?.message || 'error'})`
+        );
+        continue;
+      }
 
-      if (swallowHttpErrors) {
-        return null;
+      const info = formatBybitError(err);
+      console.error('=== BYBIT FAILURE ===');
+      console.error('context:', context);
+      console.error('method:', info.method);
+      console.error('url:', info.url);
+      console.error('params:', JSON.stringify(info.params, null, 2));
+      console.error('status:', info.status);
+      console.error('statusText:', info.statusText);
+      console.error('retCode:', info.retCode);
+      console.error('retMsg:', info.retMsg);
+      console.error('rawData:', JSON.stringify(info.rawData, null, 2));
+      console.error('axios message:', info.message);
+      console.error('stack:', err?.stack);
+      console.error('====================');
+
+      const status = err?.response?.status;
+
+      if ([400, 402, 403, 404, 429].includes(status)) {
+        console.error(
+          `[Bybit ${context}] HTTP ${status}: ${info.retMsg || info.message}`
+        );
+
+        if (swallowHttpErrors) {
+          return null;
+        }
+
+        throw err;
       }
 
       throw err;
     }
-
-    throw err;
   }
+
+  throw lastError;
 }
 
 function normalizeUsdtSymbol(symbol, contractType = 'LinearPerpetual') {
@@ -145,8 +188,8 @@ async function fetchAllSymbols() {
     };
 
     const res = await safeBybitRequest(
-      () =>
-        client.get('/v5/market/instruments-info', {
+      (httpClient) =>
+        httpClient.get('/v5/market/instruments-info', {
           params: requestParams
         }),
       'fetchAllSymbols',
@@ -187,8 +230,8 @@ async function fetchKlines(symbol, interval = 'D', limit = 200) {
 
   try {
     const res = await safeBybitRequest(
-      () =>
-        client.get('/v5/market/kline', {
+      (httpClient) =>
+        httpClient.get('/v5/market/kline', {
           params: {
             category: 'linear',
             symbol: cleanSymbol,
@@ -239,8 +282,8 @@ async function fetchKlines(symbol, interval = 'D', limit = 200) {
 
 async function fetchTicker(symbol) {
   const res = await safeBybitRequest(
-    () =>
-      client.get('/v5/market/tickers', {
+    (httpClient) =>
+      httpClient.get('/v5/market/tickers', {
         params: {
           category: 'linear',
           symbol: String(symbol).toUpperCase().trim()
@@ -259,8 +302,8 @@ async function fetchOrderBook(symbol, limit = 25) {
   const enforcedLimit = Math.min(50, Math.max(1, Number(limit)));
 
   const res = await safeBybitRequest(
-    () =>
-      client.get('/v5/market/orderbook', {
+    (httpClient) =>
+      httpClient.get('/v5/market/orderbook', {
         params: {
           category: 'linear',
           symbol: String(symbol).toUpperCase().trim(),
@@ -281,8 +324,8 @@ async function fetchOrderBook(symbol, limit = 25) {
 
 async function fetchFundingRate(symbol) {
   const res = await safeBybitRequest(
-    () =>
-      client.get('/v5/market/funding/history', {
+    (httpClient) =>
+      httpClient.get('/v5/market/funding/history', {
         params: {
           category: 'linear',
           symbol: String(symbol).toUpperCase().trim(),
