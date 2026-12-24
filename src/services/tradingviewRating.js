@@ -272,11 +272,12 @@ async function fetchSingleSymbolRating(cleanSymbol, intervalSuffix) {
   }
 }
 
-async function getTradingViewRatingsBatch(symbols = []) {
+async function getTradingViewRatingsBatch(symbols = [], options = {}) {
   if (!isEnabled(config.TRADINGVIEW_RATING_ENABLED)) {
     return new Map();
   }
 
+  const ignoreUnavailableCache = options?.ignoreUnavailableCache === true;
   const now = Date.now();
   const cacheMs = Math.max(
     0,
@@ -315,10 +316,12 @@ async function getTradingViewRatingsBatch(symbols = []) {
       continue;
     }
 
-    const negCachedAt = unavailableCache.get(cleanSymbol) || 0;
-    if (now - negCachedAt < UNAVAILABLE_CACHE_MS) {
-      results.set(cleanSymbol, unavailableResult());
-      continue;
+    if (!ignoreUnavailableCache) {
+      const negCachedAt = unavailableCache.get(cleanSymbol) || 0;
+      if (now - negCachedAt < UNAVAILABLE_CACHE_MS) {
+        results.set(cleanSymbol, unavailableResult());
+        continue;
+      }
     }
 
     toFetch.push(cleanSymbol);
