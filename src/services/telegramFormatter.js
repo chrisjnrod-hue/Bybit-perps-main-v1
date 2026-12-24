@@ -280,7 +280,19 @@ function formatTradeExitReason(reason) {
     exchange_position_closed: 'Exchange Position Closed (SL/TP/Manual)'
   };
 
-  return labels[raw] ? `${labels[raw]} (${raw})` : raw;
+  if (labels[raw]) {
+    return `${labels[raw]} (${raw})`;
+  }
+
+  const maMatch = raw.match(/^close_(below|above)_(\d+)(sma|ema|ma)$/i);
+  if (maMatch) {
+    const dir = maMatch[1].toLowerCase() === 'above' ? 'Above' : 'Below';
+    const period = maMatch[2];
+    const maType = maMatch[3].toUpperCase();
+    return `Close ${dir} ${period}${maType} (${raw})`;
+  }
+
+  return raw;
 }
 
 function formatTradeClosedAlert(payload = {}) {
