@@ -1,6 +1,6 @@
 const config = require('../config');
 const { getMtfState, setMtfState } = require('../db');
-const { evaluateMtfAlignment } = require('./mtfAlignment');
+const { evaluateMtfAlignment, REQUIRED_MTF_TFS } = require('./mtfAlignment');
 const { sma } = require('./ma');
 const { macdSeries, macdHistogram } = require('./macd');
 const { calculateCustomRating } = require('./customRatingEngine');
@@ -640,13 +640,12 @@ async function evaluateSignal(
       ? cachedSnapshot
       : null;
 
+  const mtfInput = Object.fromEntries(
+    REQUIRED_MTF_TFS.map((tf) => [tf, sortCandlesAsc(candlesByTf[tf] || [])])
+  );
+
   const mtf = evaluateMtfAlignment(
-    {
-      '5': sortCandlesAsc(candlesByTf['5'] || []),
-      '15': sortCandlesAsc(candlesByTf['15'] || []),
-      '60': sortCandlesAsc(candlesByTf['60'] || []),
-      '240': sortCandlesAsc(candlesByTf['240'] || [])
-    },
+    mtfInput,
     previousSnapshot,
     {
       tfArrivalSeq: options.tfArrivalSeq || {}
