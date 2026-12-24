@@ -379,11 +379,11 @@ async function fetchExecutionPrice(symbol) {
   return Number(ticker?.markPrice || ticker?.lastPrice || 0);
 }
 
-async function fetchExecutionDailyCandles(symbol, limit = 30) {
+async function fetchExecutionCandles(symbol, limit = 30, interval = 'D') {
   const data = await bybitPublicGet('/v5/market/kline', {
     category: 'linear',
     symbol,
-    interval: 'D',
+    interval: String(interval || 'D'),
     limit: String(Math.max(15, Math.min(200, Number(limit) || 30)))
   });
 
@@ -399,6 +399,10 @@ async function fetchExecutionDailyCandles(symbol, limit = 30) {
     }))
     .filter((c) => Number.isFinite(c.open_time) && c.open_time > 0)
     .sort((a, b) => a.open_time - b.open_time);
+}
+
+async function fetchExecutionDailyCandles(symbol, limit = 30) {
+  return fetchExecutionCandles(symbol, limit, 'D');
 }
 
 async function getLivePosition(symbol, expectedSide = 'Buy') {
@@ -963,6 +967,13 @@ async function ensureTradeFromSignal(signal, plan) {
     const existing = await getOpenTradeBySymbol(symbol);
 
     if (existing && existing.status === 'open') {
+      if (typeof existing === 'object') {
+        Object.defineProperty(existing, '_alreadyOpen', {
+          value: true,
+          enumerable: false,
+          configurable: true
+        });
+      }
       return existing;
     }
 
@@ -1075,6 +1086,31 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
   const liveOrdersEnabled = canExecuteLiveOrders();
   const env = getExecutionEnv();
 
+  const trailingLookback = Math.max(1, Number(config.TRAILING_LOOKBACK || 3));
+  const trailTf = String(config.TRAILING_STOP_TIMEFRAME || 'D').trim() || 'D';
+  const maEnabled =
+    typeof config.TRAILING_STOP_MA_ENABLED === 'boolean'
+      ? config.TRAILING_STOP_MA_ENABLED
+      : String(config.TRAILING_STOP_MA_ENABLED ?? 'true').toLowerCase() !== 'false';
+  const hardMaPeriod = Math.max(1, Number(config.TRAILING_STOP_MA_PERIOD || 14));
+  const maType =
+    String(config.TRAILING_STOP_MA_TYPE || 'SMA').trim().toUpperCase() === 'EMA'
+      ? 'EMA'
+      : 'SMA';
+  const useCandleCloseForMa =
+    typeof config.TRAILING_STOP_MA_USE_CANDLE_CLOSE === 'boolean'
+      ? config.TRAILING_STOP_MA_USE_CANDLE_CLOSE
+      : String(config.TRAILING_STOP_MA_USE_CANDLE_CLOSE ?? 'true').toLowerCase() !==
+        'false';
+  const candleLimit = Math.min(
+    200,
+    Math.max(
+      30,
+      maType === 'EMA' ? hardMaPeriod * 3 : hardMaPeriod + 15,
+      trailingLookback + 5
+    )
+  );
+
   let effectivePrice = Number(currentPrice || 0);
   let effectiveCandles = Array.isArray(candles) ? candles : [];
 
@@ -1130,12 +1166,12 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     }
   }
 
-  // On testnet with live execution enabled, fetch both mark/last price AND daily
+  // On testnet with live execution enabled, fetch mark/last price AND trailstop-TF
   // candles from the execution venue so mainnet feeds never falsely exit testnet trades.
   if (liveOrdersEnabled && env.isTestnet) {
     const [venuePriceRes, venueCandlesRes] = await Promise.allSettled([
       fetchExecutionPrice(symbol),
-      fetchExecutionDailyCandles(symbol, 30)
+      fetchExecutionCandles(symbol, candleLimit, trailTf)
     ]);
 
     if (venuePriceRes.status === 'fulfilled' && venuePriceRes.value > 0) {
@@ -1149,17 +1185,15 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     if (
       venueCandlesRes.status === 'fulfilled' &&
       Array.isArray(venueCandlesRes.value) &&
-      venueCandlesRes.value.length >= 14
+      venueCandlesRes.value.length >= hardMaPeriod
     ) {
       effectiveCandles = venueCandlesRes.value;
     } else if (venueCandlesRes.status === 'rejected') {
       console.warn(
-        `[openTradeTracker] Could not fetch testnet daily candles for ${symbol}: ${venueCandlesRes.reason?.message}`
+        `[openTradeTracker] Could not fetch testnet ${trailTf} candles for ${symbol}: ${venueCandlesRes.reason?.message}`
       );
     }
   }
-
-  const trailingLookback = Math.max(1, Number(config.TRAILING_LOOKBACK || 3));
 
   const result = evaluateTrailingStop({
     symbol,
@@ -1170,7 +1204,15 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     currentPrice: effectivePrice,
     candles: effectiveCandles,
     trailingLookback,
-    hardMaPeriod: 14
+    hardMaPeriod,
+    maEnabled,
+    maType,
+    useCandleCloseForMa,
+    breakEvenMode: config.BREAK_EVEN_MODE,
+    breakEvenActive: config.BREAK_EVEN_ACTIVE,
+    breakEvenTrailing: config.BREAK_EVEN_TRAILING,
+    breakEvenTriggerPercent: config.BREAK_EVEN_TRIGGER_PERCENT,
+    breakEvenPercent: config.BREAK_EVEN_PERCENT
   });
 
   const alertNetwork = liveOrdersEnabled ? env.network : 'paper';
@@ -1328,5 +1370,7 @@ module.exports = {
   updateTradeFromMarket,
   countOpenTrades,
   getExecutionEnv,
-  canExecuteLiveOrders
+  canExecuteLiveOrders,
+  fetchExecutionCandles,
+  fetchExecutionDailyCandles
 };
