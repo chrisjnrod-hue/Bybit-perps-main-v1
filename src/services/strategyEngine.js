@@ -1418,3 +1418,1547 @@ async function flushLiveRootSummaryQueue() {
   const enrichedRoots = attachTvRatingsToRoots(unseenRoots, tvRatingsBySymbol);
 
   const chunks = formatSummary
+
+  async function handleKline(msg) {
+  const details = parseKlineTopic(msg?.topic);
+
+  if (!details || !TIMEFRAMES.includes(details.timeframe)) {
+    return;
+  }
+
+  const parsedEntries = normalizeWsCandlesWithMeta(msg);
+
+  if (parsedEntries.length === 0) {
+    return;
+  }
+
+  const candles = parsedEntries.map((entry) => entry.candle);
+  const hasConfirmedCandle = parsedEntries.some((entry) => entry.confirmed);
+
+  const bufferKey = `${details.symbol}:${details.timeframe}`;
+  const isDailyTf = details.timeframe === 'D';
+  const isActiveRoot = activeRoots.has(details.symbol);
+  const previousSeenEntry = lastSeenCandleByKey.get(bufferKey) || null;
+  let hasNewCandleOpen = false;
+  let latestOpenTime = 0;
+
+  mtfRefreshCooldownByKey.delete(bufferKey);
+
+  if (isDailyTf) {
+    dailyRefreshCooldownBySymbol.delete(details.symbol);
+  }
+
+  for (const entry of parsedEntries) {
+    const { candle, confirmed } = entry;
+
+    if (candle.open_time > latestOpenTime) {
+      latestOpenTime = candle.open_time;
+    }
+
+    const previousOpenTime = lastKlineOpenTimeByKey.get(bufferKey) || 0;
+    if (candle.open_time > previousOpenTime) {
+      hasNewCandleOpen = true;
+      lastKlineOpenTimeByKey.set(bufferKey, candle.open_time);
+      const seqMap = lastKlineOpenSeqBySymbol.get(details.symbol) || {};
+      seqMap[details.timeframe] = ++klineArrivalSeq;
+      lastKlineOpenSeqBySymbol.set(details.symbol, seqMap);
+    }
+
+    const prevSeen = lastSeenCandleByKey.get(bufferKey);
+    if (!prevSeen || candle.open_time >= prevSeen.candle.open_time) {
+      lastSeenCandleByKey.set(bufferKey, {
+        candle,
+        confirmed:
+          prevSeen && prevSeen.candle.open_time === candle.open_time
+            ? prevSeen.confirmed || confirmed
+            : confirmed
+      });
+    }
+
+    if (seedingHistory) {
+      const previous = bufferedKlines.get(bufferKey);
+
+      if (
+        !previous ||
+        candle.open_time >= previous.candle.open_time
+      ) {
+        bufferedKlines.set(bufferKey, {
+          symbol: details.symbol,
+          timeframe: details.timeframe,
+          candle
+        });
+      }
+    }
+  }
+
+  if (isDailyTf && hasNewCandleOpen) {
+    clearOldSessionTradeCounts(details.symbol, latestOpenTime);
+    const existingActive = activeRoots.get(details.symbol);
+    if (
+      existingActive &&
+      Number(existingActive.dailyCandleTime || 0) < latestOpenTime
+    ) {
+      activeRoots.delete(details.symbol);
+    }
+  }
+
+  if (seedingHistory) {
+    return;
+  }
+
+  const nowMs = Date.now();
+  const isNewDailyOpen = isDailyTf && hasNewCandleOpen;
+  const lastDailyWriteAt = lastDailyDbWriteAtBySymbol.get(details.symbol) || 0;
+  const shouldWriteDailyIntrabar =
+    isDailyTf && nowMs - lastDailyWriteAt >= DAILY_DB_WRITE_INTERVAL_MS;
+  const shouldPersistKline =
+    hasNewCandleOpen ||
+    hasConfirmedCandle ||
+    candles.length > 1 ||
+    shouldWriteDailyIntrabar;
+
+  if (!shouldPersistKline) {
+    if (isActiveRoot) {
+      marketDataCache.delete(details.symbol);
+    }
+
+    const syncIntraday =
+      config.SYNC_TRADES_ON_INTRADAY_KLINE === true ||
+      String(config.SYNC_TRADES_ON_INTRADAY_KLINE || '')
+        .toLowerCase() === 'true';
+
+    if (syncIntraday) {
+      void syncOpenTradesFromMarket();
+    }
+
+    return;
+  }
+
+  try {
+    let candlesToSave = candles;
+
+    if (
+      !isDailyTf &&
+      isActiveRoot &&
+      hasNewCandleOpen &&
+      previousSeenEntry &&
+      !previousSeenEntry.confirmed &&
+      previousSeenEntry.candle.open_time < candles[0].open_time
+    ) {
+      candlesToSave = [previousSeenEntry.candle, ...candles];
+    }
+
+    if (candlesToSave.length === 1) {
+      await saveKline(details.symbol, details.timeframe, candlesToSave[0]);
+    } else {
+      await saveKlines(details.symbol, details.timeframe, candlesToSave);
+    }
+
+    if (isDailyTf) {
+      lastDailyDbWriteAtBySymbol.set(details.symbol, nowMs);
+    }
+
+    if (hasNewCandleOpen || isDailyTf || isActiveRoot) {
+      marketDataCache.delete(details.symbol);
+    }
+
+    if (isNewDailyOpen) {
+      const inDailyOpenHandoff =
+        isDailyOpenScanEnabled() &&
+        nowMs - getCurrentDailyOpenTime(nowMs) < DAILY_OPEN_HANDOFF_MS;
+
+      if (!inDailyOpenHandoff) {
+        scheduleSymbolEvaluation(details.symbol, {
+          immediate: true,
+          delayOverrideMs: 0
+        });
+      }
+    } else if (!isDailyTf) {
+      if (hasNewCandleOpen && isActiveRoot) {
+        scheduleSymbolEvaluation(details.symbol, {
+          immediate: true,
+          delayOverrideMs: 0,
+          skipFreshBucketGraceMs: LIVE_MTF_FRESH_GRACE_MS
+        });
+      }
+    } else if (!isBoundaryScanEnabled()) {
+      scheduleSymbolEvaluation(details.symbol, {
+        immediate: false,
+        delayOverrideMs: NON_ROOT_MARKET_DEBOUNCE_MS
+      });
+    }
+
+    const { trailingTf, maTf } = getTrailingTimeframes();
+    const isTrailingOrMaTfEvent =
+      (hasNewCandleOpen || hasConfirmedCandle) &&
+      (details.timeframe === trailingTf || details.timeframe === maTf);
+    const syncIntraday =
+      config.SYNC_TRADES_ON_INTRADAY_KLINE === true ||
+      String(config.SYNC_TRADES_ON_INTRADAY_KLINE || '')
+        .toLowerCase() === 'true';
+
+    if (isDailyTf || isTrailingOrMaTfEvent || syncIntraday) {
+      void syncOpenTradesFromMarket();
+    }
+  } catch (error) {
+    console.error(
+      `Failed to store WS candle for ${details.symbol}:`,
+      error
+    );
+  }
+}
+
+function scheduleSymbolEvaluation(
+  symbol,
+  {
+    immediate = false,
+    delayOverrideMs = null,
+    discoveredRoot = null,
+    skipFreshBucketGraceMs = 0,
+    mtfMaxAttempts = 1
+  } = {}
+) {
+  if (!symbol) {
+    return;
+  }
+
+  const delayMs =
+    delayOverrideMs !== null
+      ? Math.max(0, Number(delayOverrideMs) || 0)
+      : immediate
+        ? IMMEDIATE_EVALUATION_DEBOUNCE_MS
+        : EVALUATION_DEBOUNCE_MS;
+
+  const existing = pendingEvaluations.get(symbol);
+  const mergedDiscoveredRoot = mergeDiscoveredRoots(
+    existing?.discoveredRoot || null,
+    discoveredRoot
+  );
+
+  if (existing) {
+    existing.discoveredRoot = mergedDiscoveredRoot;
+    existing.skipFreshBucketGraceMs = Math.min(
+      existing.skipFreshBucketGraceMs ?? skipFreshBucketGraceMs,
+      skipFreshBucketGraceMs
+    );
+    existing.mtfMaxAttempts = Math.max(
+      existing.mtfMaxAttempts || 1,
+      mtfMaxAttempts
+    );
+
+    const shouldPreempt =
+      (immediate && !existing.immediate) ||
+      (delayMs === 0 && (existing.delayMs ?? delayMs) > 0);
+
+    if (!shouldPreempt) {
+      return;
+    }
+
+    clearTimeout(existing.timer);
+    pendingEvaluations.delete(symbol);
+  }
+
+  const timer = setTimeout(() => {
+    const entry = pendingEvaluations.get(symbol);
+    pendingEvaluations.delete(symbol);
+    void processSymbol(symbol, entry?.discoveredRoot || null, {
+      skipFreshBucketGraceMs: entry?.skipFreshBucketGraceMs ?? 0,
+      mtfMaxAttempts: entry?.mtfMaxAttempts ?? 1
+    });
+  }, delayMs);
+
+  pendingEvaluations.set(symbol, {
+    timer,
+    immediate,
+    delayMs,
+    discoveredRoot: mergedDiscoveredRoot,
+    skipFreshBucketGraceMs,
+    mtfMaxAttempts
+  });
+}
+
+async function processSymbol(symbol, discoveredRoot = null, options = {}) {
+  if (!startupReady) {
+    deferredSymbols.set(
+      symbol,
+      mergeDiscoveredRoots(
+        deferredSymbols.get(symbol) || null,
+        discoveredRoot
+      )
+    );
+    return;
+  }
+
+  try {
+    await evaluateSymbol(symbol, {
+      ...(discoveredRoot ? { discoveredRoot } : {}),
+      skipFreshBucketGraceMs: options.skipFreshBucketGraceMs ?? 0,
+      mtfMaxAttempts: options.mtfMaxAttempts ?? 1
+    });
+  } catch (error) {
+    console.error(
+      `Signal evaluation failed for ${symbol}:`,
+      error
+    );
+  }
+}
+
+function handleMarketUpdate(symbol) {
+  if (!symbol) {
+    return;
+  }
+
+  marketDataCache.delete(symbol);
+
+  if (isBoundaryScanEnabled() || activeRoots.has(symbol)) {
+    return;
+  }
+
+  scheduleSymbolEvaluation(symbol, {
+    delayOverrideMs: NON_ROOT_MARKET_DEBOUNCE_MS
+  });
+}
+
+function getWatchSymbolsAllowlist() {
+  const raw = config.WATCH_SYMBOLS;
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string' && raw.trim()
+      ? raw.split(',')
+      : [];
+
+  return new Set(
+    list
+      .map((s) => String(s || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+}
+
+function compileSymbolFilterRegex() {
+  const fallback = '^[A-Z0-9]+USDT(\\.P)?$';
+  const raw = String(config.SYMBOL_FILTER || fallback).trim();
+  try {
+    return new RegExp(raw || fallback);
+  } catch (err) {
+    console.warn(
+      `[strategyEngine] Invalid SYMBOL_FILTER regex "${raw}" (${err.message}); using default.`
+    );
+    return new RegExp(fallback);
+  }
+}
+
+async function discoverSymbols() {
+  const instruments = await fetchAllSymbols();
+  const watchAllowlist = getWatchSymbolsAllowlist();
+  const symbolFilterRegex = compileSymbolFilterRegex();
+  const rawMaxSymbols = Number(config.STARTUP_SCAN_MAX_SYMBOLS ?? 50000);
+  const maxSymbols =
+    Number.isFinite(rawMaxSymbols) && rawMaxSymbols > 0
+      ? Math.trunc(rawMaxSymbols)
+      : 50000;
+
+  const normalized = [];
+
+  for (const instrument of instruments) {
+    const symbol = String(instrument?.symbol || '')
+      .trim()
+      .toUpperCase();
+
+    if (!symbol) {
+      continue;
+    }
+
+    if (!symbolFilterRegex.test(symbol)) {
+      continue;
+    }
+
+    if (watchAllowlist.size > 0 && !watchAllowlist.has(symbol)) {
+      continue;
+    }
+
+    if (normalized.length >= maxSymbols) {
+      break;
+    }
+
+    symbols.add(symbol);
+
+    normalized.push({
+      symbol,
+      base:
+        instrument.base || symbol.replace(/USDT(\.P)?$/i, ''),
+      quote: instrument.quote || 'USDT'
+    });
+  }
+
+  if (watchAllowlist.size > 0) {
+    const missing = [...watchAllowlist].filter((s) => !symbols.has(s));
+    if (missing.length > 0) {
+      console.warn(
+        `[strategyEngine] WATCH_SYMBOLS not found in eligible instruments: ${missing.join(', ')}`
+      );
+    }
+  }
+
+  for (const debugSymbol of ROOT_DEBUG_SYMBOLS) {
+    console.log('[root-debug] discovery', {
+      symbol: debugSymbol,
+      discovered: symbols.has(debugSymbol)
+    });
+  }
+
+  if (symbols.size === 0) {
+    throw new Error(
+      'No eligible symbols returned by fetchAllSymbols().'
+    );
+  }
+
+  const concurrency = Number(
+    config.SCAN_CONCURRENCY || DEFAULT_SCAN_CONCURRENCY
+  );
+
+  await mapWithConcurrency(
+    normalized,
+    concurrency,
+    async (item) => {
+      await upsertSymbol(
+        item.symbol,
+        item.base,
+        item.quote,
+        'active'
+      );
+    }
+  );
+
+  console.log(
+    `[strategyEngine] Loaded ${symbols.size} eligible symbols for scanning` +
+      `${watchAllowlist.size > 0 ? ` (WATCH_SYMBOLS=${watchAllowlist.size})` : ''}` +
+      `${normalized.length >= maxSymbols ? ` (capped at STARTUP_SCAN_MAX_SYMBOLS=${maxSymbols})` : ''}.`
+  );
+
+  return [...symbols];
+}
+
+async function seedHistoricalCandles(symbolList) {
+  const requestedLimit = Number(config.SEED_KLINES_LIMIT || 120);
+  const limit = Math.max(120, Math.min(200, requestedLimit));
+  const concurrency = Math.max(
+    1,
+    Number(config.SEED_CONCURRENCY || DEFAULT_SEED_CONCURRENCY)
+  );
+
+  await mapWithConcurrency(symbolList, concurrency, async (symbol) => {
+    await Promise.all(
+      TIMEFRAMES.map(async (timeframe) => {
+        try {
+          const candles = await fetchKlinesWithRetry(
+            symbol,
+            timeframe,
+            limit,
+            3
+          );
+
+          if (Array.isArray(candles) && candles.length > 0) {
+            await saveKlines(symbol, timeframe, candles);
+          }
+        } catch (error) {
+          console.error(
+            `History seed failed for ${symbol} ${timeframe}:`,
+            error.message
+          );
+        }
+      })
+    );
+  });
+}
+
+async function sendSummaryChunksSequential(chunks, batchKey) {
+  if (!Array.isArray(chunks) || chunks.length === 0) {
+    return true;
+  }
+
+  for (let index = 0; index < chunks.length; index += 1) {
+    const chunk = chunks[index];
+    const dedupeKey = `${batchKey}:chunk:${index}`;
+    let delivered = false;
+
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      try {
+        const sent = await sendTelegramBlock(chunk, dedupeKey);
+
+        if (sent) {
+          delivered = true;
+          break;
+        }
+      } catch (error) {
+        console.error(
+          `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} failed (attempt ${attempt}/4):`,
+          error.message
+        );
+      }
+
+      if (attempt < 4) {
+        await delay(600 * attempt);
+      }
+    }
+
+    if (!delivered) {
+      console.error(
+        `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} was not delivered.`
+      );
+      return false;
+    }
+
+    if (index < chunks.length - 1) {
+      await delay(SUMMARY_CHUNK_INTERVAL_MS);
+    }
+  }
+
+  return true;
+}
+
+async function sendRootSummary(
+  roots,
+  scanType,
+  { scanStartedAt = Date.now() } = {}
+) {
+  const summaryRoots = (roots || []).map((root) => ({
+    ...root,
+    summaryKey: rootSummaryKey(root)
+  }));
+
+  for (const debugSymbol of ROOT_DEBUG_SYMBOLS) {
+    console.log('[root-debug] summary membership', {
+      scanType,
+      symbol: debugSymbol,
+      included: summaryRoots.some(
+        (root) => root.symbol === debugSymbol
+      )
+    });
+  }
+
+  if (scanType === 'startup') {
+    if (summaryRoots.length === 0) {
+      return [];
+    }
+
+    const chunks = formatSummaryTelegramChunks(summaryRoots);
+    const batchKey = `${scanType}:${Date.now()}`;
+
+    const allChunksSent = await sendSummaryChunksSequential(
+      chunks,
+      batchKey
+    );
+
+    if (!allChunksSent) {
+      return [];
+    }
+
+    await Promise.all(
+      summaryRoots.map((root) =>
+        markNotificationSent(
+          root.summaryKey,
+          root.symbol,
+          root.dailyCandleTime,
+          root.reason
+        )
+      )
+    );
+
+    return summaryRoots;
+  }
+
+  const unseenFlags = await Promise.all(
+    summaryRoots.map((root) => notificationWasSent(root.summaryKey))
+  );
+
+  const unseenRoots = summaryRoots.filter(
+    (_, idx) => !unseenFlags[idx]
+  );
+
+  if (unseenRoots.length === 0) {
+    if (scanType === 'boundary') {
+      const bucketTs =
+        Number.isFinite(Number(scanStartedAt)) && Number(scanStartedAt) > 0
+          ? Number(scanStartedAt)
+          : Date.now();
+      const intervalBucket = Math.floor(
+        bucketTs / getBoundaryScanIntervalMs()
+      );
+
+      await sendTelegramBlock(
+        'No new signals at this time interval.',
+        `no-new-root:${scanType}:${intervalBucket}`
+      );
+    }
+
+    return [];
+  }
+
+  const chunks = formatSummaryTelegramChunks(unseenRoots);
+  const batchKey = `${scanType}:${unseenRoots
+    .map((root) => root.summaryKey)
+    .join('|')}`;
+
+  const allChunksSent = await sendSummaryChunksSequential(
+    chunks,
+    batchKey
+  );
+
+  if (!allChunksSent) {
+    return [];
+  }
+
+  await Promise.all(
+    unseenRoots.map((root) =>
+      markNotificationSent(
+        root.summaryKey,
+        root.symbol,
+        root.dailyCandleTime,
+        root.reason
+      )
+    )
+  );
+
+  return unseenRoots;
+}
+
+function prioritizeSymbolsForRootScan(symbolList, persistedRoots) {
+  const currentDailyOpen = getCurrentDailyOpenTime();
+  const activeOrPersisted = [];
+  const wsFreshDaily = [];
+  const remaining = [];
+
+  for (const symbol of symbolList) {
+    if (activeRoots.has(symbol) || persistedRoots.has(symbol)) {
+      activeOrPersisted.push(symbol);
+    } else if (
+      (lastKlineOpenTimeByKey.get(`${symbol}:D`) || 0) >=
+      currentDailyOpen
+    ) {
+      wsFreshDaily.push(symbol);
+    } else {
+      remaining.push(symbol);
+    }
+  }
+
+  return [...activeOrPersisted, ...wsFreshDaily, ...remaining];
+}
+
+async function collectCurrentRoots(
+  symbolList,
+  { requireCurrentDayCandle = false, onRootFound = null, onStaleDaily = null } = {}
+) {
+  let checked = 0;
+  let macdFlipMatches = 0;
+  let maMatches = 0;
+  let errors = 0;
+
+  const currentDailyOpenTime = getCurrentDailyOpenTime();
+  const persistedRoots =
+    await getPersistedRootsForCurrentDailyCandles(symbolList);
+
+  const orderedSymbols = prioritizeSymbolsForRootScan(
+    symbolList,
+    persistedRoots
+  );
+
+  for (const debugSymbol of ROOT_DEBUG_SYMBOLS) {
+    console.log('[root-debug] collect roots', {
+      symbol: debugSymbol,
+      includedInList: symbolList.includes(debugSymbol)
+    });
+  }
+
+  const concurrency = Number(
+    config.SCAN_CONCURRENCY || DEFAULT_SCAN_CONCURRENCY
+  );
+
+  const scanned = await mapWithConcurrency(
+    orderedSymbols,
+    concurrency,
+    async (symbol) => {
+      checked += 1;
+
+      try {
+        const result = await getDailyRoot(symbol, {
+          requireCurrentDayCandle
+        });
+
+        if (!result) {
+          if (typeof onStaleDaily === 'function' && requireCurrentDayCandle) {
+            onStaleDaily(symbol);
+          }
+
+          if (ROOT_DEBUG_SYMBOLS.has(symbol)) {
+            console.log('[root-debug] no root result', { symbol });
+          }
+
+          return null;
+        }
+
+        if (
+          typeof onStaleDaily === 'function' &&
+          requireCurrentDayCandle &&
+          Number(result.dailyCandleTime || 0) < currentDailyOpenTime
+        ) {
+          onStaleDaily(symbol);
+        }
+
+        const activeRoot = activeRoots.get(symbol);
+
+        if (
+          activeRoot &&
+          activeRoot.dailyCandleTime !== result.dailyCandleTime
+        ) {
+          activeRoots.delete(symbol);
+        }
+
+        const currentRoot = result.root;
+        const persistedRoot = persistedRoots.get(symbol);
+
+        const persistedMatchesDailyCandle =
+          persistedRoot &&
+          Number(persistedRoot.dailyCandleTime || 0) ===
+            Number(result.dailyCandleTime || 0);
+
+        const activeMatchesDailyCandle =
+          activeRoot &&
+          Number(activeRoot.dailyCandleTime || 0) ===
+            Number(result.dailyCandleTime || 0);
+
+        if (currentRoot) {
+          if (currentRoot.positiveFlip) {
+            macdFlipMatches += 1;
+          }
+
+          if (currentRoot.openAndPriceAboveMa7) {
+            maMatches += 1;
+          }
+
+          activeRoots.set(symbol, {
+            dailyCandleTime: result.dailyCandleTime,
+            root: currentRoot
+          });
+
+          if (ROOT_DEBUG_SYMBOLS.has(symbol)) {
+            console.log('[root-debug] included in collected roots', {
+              symbol,
+              reason: currentRoot.reason,
+              positiveFlip: currentRoot.positiveFlip,
+              openAndPriceAboveMa7: currentRoot.openAndPriceAboveMa7
+            });
+          }
+        } else if (
+          persistedMatchesDailyCandle &&
+          !activeMatchesDailyCandle
+        ) {
+          activeRoots.set(symbol, {
+            dailyCandleTime: result.dailyCandleTime,
+            root: {
+              symbol,
+              dailyCandleTime: result.dailyCandleTime,
+              reason: persistedRoot.reason
+            }
+          });
+        }
+
+        const rootToMonitor =
+          currentRoot ||
+          (activeMatchesDailyCandle && activeRoot.root) ||
+          (persistedMatchesDailyCandle
+            ? {
+                symbol,
+                dailyCandleTime: result.dailyCandleTime,
+                reason: persistedRoot.reason
+              }
+            : null);
+
+        if (!rootToMonitor) {
+          return null;
+        }
+
+        const rootItem = {
+          symbol,
+          dailyCandleTime: result.dailyCandleTime,
+          reason: rootToMonitor.reason,
+          root: rootToMonitor,
+          currentCriteriaMatched: Boolean(currentRoot),
+          newlyDiscovered:
+            Boolean(currentRoot) &&
+            !activeMatchesDailyCandle &&
+            !persistedMatchesDailyCandle
+        };
+
+        if (typeof onRootFound === 'function') {
+          onRootFound(rootItem);
+        }
+
+        return rootItem;
+      } catch (error) {
+        errors += 1;
+
+        console.error(
+          `[strategyEngine] Root scan failed for ${symbol}:`,
+          error.message
+        );
+
+        return null;
+      }
+    }
+  );
+
+  const roots = scanned.filter(Boolean);
+
+  console.log(
+    `[strategyEngine] Root scan checked=${checked}, ` +
+      `validRoots=${roots.length}, ` +
+      `MACD-flip=${macdFlipMatches}, ` +
+      `above-7MA=${maMatches}, errors=${errors}.`
+  );
+
+  for (const debugSymbol of ROOT_DEBUG_SYMBOLS) {
+    console.log('[root-debug] current summary membership', {
+      symbol: debugSymbol,
+      included: roots.some(
+        (root) =>
+          root.symbol === debugSymbol && root.currentCriteriaMatched
+      )
+    });
+  }
+
+  return roots;
+}
+
+function createStreamingRootDispatcher() {
+  const concurrency = Math.max(
+    1,
+    Number(config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY)
+  );
+  const queue = [];
+  const tasks = [];
+  const prewarmBuffer = [];
+  let prewarmTimer = null;
+  let active = 0;
+
+  function flushPrewarmBuffer() {
+    if (prewarmTimer) {
+      clearTimeout(prewarmTimer);
+      prewarmTimer = null;
+    }
+
+    if (prewarmBuffer.length === 0) {
+      return;
+    }
+
+    const batch = prewarmBuffer.splice(0, prewarmBuffer.length);
+    prewarmTradingViewRatings(batch);
+  }
+
+  function schedulePrewarm(root) {
+    if (typeof getTradingViewRatingsBatch !== 'function' || !root?.symbol) {
+      return;
+    }
+
+    prewarmBuffer.push(root);
+
+    if (prewarmTimer) {
+      return;
+    }
+
+    prewarmTimer = setTimeout(flushPrewarmBuffer, 50);
+    prewarmTimer.unref?.();
+  }
+
+  function pump() {
+    while (active < concurrency && queue.length > 0) {
+      const { root, resolve } = queue.shift();
+      active += 1;
+
+      evaluateSymbol(root.symbol, {
+        discoveredRoot: root
+      })
+        .catch((error) => {
+          console.error(
+            `MTF evaluation failed for ${root.symbol}:`,
+            error.message
+          );
+        })
+        .finally(() => {
+          active -= 1;
+          resolve();
+          pump();
+        });
+    }
+  }
+
+  return {
+    enqueue(root) {
+      schedulePrewarm(root);
+      tasks.push(
+        new Promise((resolve) => {
+          queue.push({ root, resolve });
+        })
+      );
+      pump();
+    },
+    waitAll() {
+      flushPrewarmBuffer();
+      return Promise.all(tasks);
+    }
+  };
+}
+
+async function dispatchRoots(
+  roots,
+  { skipPrewarm = false, tvRatingsBySymbol = null } = {}
+) {
+  if (!Array.isArray(roots) || roots.length === 0) {
+    return;
+  }
+
+  const prewarmedMap =
+    tvRatingsBySymbol instanceof Map
+      ? tvRatingsBySymbol
+      : skipPrewarm
+        ? new Map()
+        : await prewarmTradingViewRatings(roots);
+
+  const concurrency = Number(
+    config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY
+  );
+
+  await mapWithConcurrency(roots, concurrency, async (root) => {
+    try {
+      await evaluateSymbol(root.symbol, {
+        discoveredRoot: root,
+        prewarmedTvRating: prewarmedMap.get(root.symbol) || null
+      });
+    } catch (error) {
+      console.error(
+        `MTF evaluation failed for ${root.symbol}:`,
+        error.message
+      );
+    }
+  });
+}
+
+function currentCriteriaRoots(roots) {
+  return (roots || []).filter((root) => root.currentCriteriaMatched);
+}
+
+async function filterUnseenSummaryRoots(summary) {
+  if (!Array.isArray(summary) || summary.length === 0) {
+    return [];
+  }
+
+  const keyed = summary.map((root) => ({
+    ...root,
+    summaryKey: rootSummaryKey(root)
+  }));
+
+  const sentFlags = await Promise.all(
+    keyed.map((root) => notificationWasSent(root.summaryKey))
+  );
+
+  return keyed.filter((_, idx) => !sentFlags[idx]);
+}
+
+async function sendSummaryWithTvAndDispatch(
+  roots,
+  summary,
+  scanType,
+  { scanStartedAt } = {}
+) {
+  let tvRatingsBySymbol = new Map();
+
+  const tvSummaryTargets =
+    scanType === 'startup'
+      ? summary
+      : await filterUnseenSummaryRoots(summary);
+
+  if (tvSummaryTargets.length > 0) {
+    tvRatingsBySymbol = await prewarmTradingViewRatings(tvSummaryTargets, {
+      timeoutMs: TV_SUMMARY_WAIT_MS
+    });
+    const targetSymbols = new Set(
+      tvSummaryTargets.map((root) =>
+        String(root?.symbol || '').trim().toUpperCase()
+      )
+    );
+    const extraRoots = (roots || []).filter(
+      (root) =>
+        root?.symbol &&
+        !targetSymbols.has(String(root.symbol).trim().toUpperCase())
+    );
+    if (extraRoots.length > 0) {
+      void prewarmTradingViewRatings(extraRoots, {
+        timeoutMs: TV_PREWARM_WAIT_MS
+      });
+    }
+    await sendRootSummary(
+      attachTvRatingsToRoots(summary, tvRatingsBySymbol),
+      scanType,
+      { scanStartedAt }
+    );
+  } else {
+    [, tvRatingsBySymbol] = await Promise.all([
+      sendRootSummary(summary, scanType, { scanStartedAt }),
+      prewarmTradingViewRatings(roots)
+    ]);
+  }
+
+  await dispatchRoots(roots, {
+    skipPrewarm: true,
+    tvRatingsBySymbol
+  });
+}
+
+async function runInitialScan(symbolList) {
+  return runExclusiveBatchScan(async () => {
+    const scanStartedAt = Date.now();
+    const roots = await collectCurrentRoots(symbolList, {
+      requireCurrentDayCandle: true
+    });
+
+    const summary = currentCriteriaRoots(roots);
+
+    for (const symbol of ROOT_DEBUG_SYMBOLS) {
+      console.log('[root-debug] startup summary membership', {
+        symbol,
+        included: summary.some((root) => root.symbol === symbol)
+      });
+    }
+
+    await sendSummaryWithTvAndDispatch(roots, summary, 'startup', {
+      scanStartedAt
+    });
+  });
+}
+
+async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
+  if (dailyOpenScanRunning) {
+    return;
+  }
+
+  dailyOpenScanRunning = true;
+
+  try {
+    await runExclusiveBatchScan(async () => {
+      const scanStartedAt =
+        Number.isFinite(Number(scheduledBoundaryMs)) &&
+        Number(scheduledBoundaryMs) > 0
+          ? Number(scheduledBoundaryMs)
+          : Date.now();
+      const scanDailyOpenTime = getCurrentDailyOpenTime(scanStartedAt);
+      lastDailyOpenBoundaryAt = Date.now();
+
+      marketDataCache.clear();
+      pendingLiveRoots.clear();
+      dailyRefreshCooldownBySymbol.clear();
+
+      const staleDailySymbols = new Set();
+      const roots = await collectCurrentRoots([...symbols], {
+        requireCurrentDayCandle: true,
+        onStaleDaily: (symbol) => staleDailySymbols.add(symbol)
+      });
+
+      const freshRoots = roots.filter(
+        (root) => Number(root.dailyCandleTime || 0) >= scanDailyOpenTime
+      );
+      const summary = currentCriteriaRoots(freshRoots);
+
+      for (const symbol of ROOT_DEBUG_SYMBOLS) {
+        console.log('[root-debug] daily-open summary membership', {
+          symbol,
+          included: summary.some((root) => root.symbol === symbol)
+        });
+      }
+
+      await sendSummaryWithTvAndDispatch(freshRoots, summary, 'daily-open', {
+        scanStartedAt
+      });
+
+      console.log(
+        `[strategyEngine] Daily-open scan completed in ${Date.now() - lastDailyOpenBoundaryAt}ms ` +
+          `(freshRoots=${freshRoots.length}, staleDaily=${staleDailySymbols.size}).`
+      );
+
+      if (staleDailySymbols.size > 0) {
+        console.warn(
+          `[strategyEngine] Daily-open retry for ${staleDailySymbols.size} symbol(s) awaiting new 1D candle.`
+        );
+        await delay(DAILY_OPEN_RETRY_DELAY_MS);
+        for (const sym of staleDailySymbols) {
+          dailyRefreshCooldownBySymbol.delete(sym);
+        }
+
+        const stillStaleSymbols = new Set();
+        const retryRoots = await collectCurrentRoots([...staleDailySymbols], {
+          requireCurrentDayCandle: true,
+          onStaleDaily: (symbol) => stillStaleSymbols.add(symbol)
+        });
+
+        const freshRetryRoots = retryRoots.filter(
+          (root) => Number(root.dailyCandleTime || 0) >= scanDailyOpenTime
+        );
+
+        if (freshRetryRoots.length > 0) {
+          const retrySummary = currentCriteriaRoots(freshRetryRoots);
+          await sendSummaryWithTvAndDispatch(
+            freshRetryRoots,
+            retrySummary,
+            'daily-open',
+            { scanStartedAt }
+          );
+        }
+
+        if (stillStaleSymbols.size > 0) {
+          console.warn(
+            `[strategyEngine] Daily-open retry finished with ${stillStaleSymbols.size} symbol(s) still awaiting new 1D candle.`
+          );
+        }
+      }
+    });
+  } catch (error) {
+    console.error('1D open boundary scan failed:', error);
+  } finally {
+    dailyOpenScanRunning = false;
+  }
+}
+
+async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
+  if (boundaryScanRunning) {
+    console.warn(
+      '[strategyEngine] Boundary scan skipped because previous boundary scan is still running.'
+    );
+    return;
+  }
+
+  const slotMs =
+    Number.isFinite(Number(scheduledBoundaryMs)) &&
+    Number(scheduledBoundaryMs) > 0
+      ? Number(scheduledBoundaryMs)
+      : Date.now();
+
+  if (
+    isDailyOpenScanEnabled() &&
+    (isTimestampOnDailyOpenSlot(slotMs) ||
+      Date.now() - lastDailyOpenBoundaryAt < 45 * 1000)
+  ) {
+    return;
+  }
+
+  boundaryScanRunning = true;
+
+  try {
+    await runExclusiveBatchScan(async () => {
+      const scanStartedAt = slotMs;
+      const runStartWall = Date.now();
+      marketDataCache.clear();
+      pendingLiveRoots.clear();
+
+      const roots = await collectCurrentRoots([...symbols], {
+        requireCurrentDayCandle: true
+      });
+
+      const summary = currentCriteriaRoots(roots);
+
+      for (const symbol of ROOT_DEBUG_SYMBOLS) {
+        console.log('[root-debug] boundary summary membership', {
+          symbol,
+          included: summary.some((root) => root.symbol === symbol)
+        });
+      }
+
+      await sendSummaryWithTvAndDispatch(roots, summary, 'boundary', {
+        scanStartedAt
+      });
+
+      console.log(
+        `[strategyEngine] Boundary scan (${new Date(scanStartedAt).toISOString()}) ` +
+          `completed in ${Date.now() - runStartWall}ms (roots=${roots.length}).`
+      );
+    });
+  } catch (error) {
+    console.error('Boundary scan failed:', error);
+  } finally {
+    boundaryScanRunning = false;
+  }
+}
+
+async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
+  // Runs in parallel with boundary scans so no 5m MTF alignment alert is missed.
+  // Still skips initial startup scan (!startupReady) and daily-open (00:00 UTC) scans.
+  if (!startupReady || mtf5mScanRunning || dailyOpenScanRunning) {
+    return;
+  }
+
+  const slotMs =
+    Number.isFinite(Number(scheduledSlotMs)) &&
+    Number(scheduledSlotMs) > 0
+      ? Number(scheduledSlotMs)
+      : Date.now();
+
+  if (isTimestampOnDailyOpenSlot(slotMs)) {
+    return;
+  }
+
+  const activeEntries = [...activeRoots.entries()];
+
+  if (activeEntries.length === 0) {
+    return;
+  }
+
+  mtf5mScanRunning = true;
+  const runStartWall = Date.now();
+
+  try {
+    // Non-blocking warm-up so TradingView requests deduplicate in-flight
+    // without stalling fast MTF alignment checks. Skip while a boundary scan
+    // is already prewarming TradingView for its summary batch.
+    if (!boundaryScanRunning) {
+      void prewarmTradingViewRatings(
+        activeEntries.map(([symbol]) => symbol),
+        { timeoutMs: TV_PREWARM_WAIT_MS }
+      );
+    }
+
+    const concurrency = Math.max(
+      1,
+      Number(config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY)
+    );
+
+    await mapWithConcurrency(
+      activeEntries,
+      concurrency,
+      async ([symbol, entry]) => {
+        if (dailyOpenScanRunning) {
+          return;
+        }
+        try {
+          await evaluateSymbol(symbol, {
+            discoveredRoot: entry?.root
+              ? {
+                  symbol,
+                  dailyCandleTime: entry.dailyCandleTime,
+                  reason: entry.root.reason,
+                  root: entry.root,
+                  currentCriteriaMatched: false,
+                  newlyDiscovered: false
+                }
+              : null,
+            skipFreshBucketGraceMs: 0,
+            mtfMaxAttempts: 2
+          });
+        } catch (error) {
+          console.error(
+            `[strategyEngine] 5m MTF alignment check failed for ${symbol}:`,
+            error.message
+          );
+        }
+      }
+    );
+
+    console.log(
+      `[strategyEngine] 5m MTF alignment scan (${new Date(slotMs).toISOString()}) ` +
+        `checked ${activeEntries.length} active root(s) in ${Date.now() - runStartWall}ms.`
+    );
+  } finally {
+    mtf5mScanRunning = false;
+  }
+}
+
+async function drainDeferredSymbols() {
+  if (!startupReady || deferredSymbols.size === 0) {
+    return;
+  }
+
+  const pending = [...deferredSymbols.entries()];
+  deferredSymbols.clear();
+
+  await mapWithConcurrency(
+    pending,
+    Number(
+      config.DISPATCH_CONCURRENCY || DEFAULT_DISPATCH_CONCURRENCY
+    ),
+    async ([symbol, discoveredRoot]) => {
+      await processSymbol(symbol, discoveredRoot);
+    }
+  );
+}
+
+function resolveBoundaryScanTimeframe() {
+  const configuredMs = Number(
+    config.BOUNDARY_SCAN_INTERVAL_MS || 15 * 60 * 1000
+  );
+
+  const exact = Object.entries(BYBIT_TF_MS).find(
+    ([, ms]) => ms === configuredMs
+  );
+
+  if (exact) {
+    return exact[0];
+  }
+
+  const sorted = Object.entries(BYBIT_TF_MS).sort((a, b) => a[1] - b[1]);
+
+  for (const [timeframe, ms] of sorted) {
+    if (configuredMs <= ms) {
+      return timeframe;
+    }
+  }
+
+  return '15';
+}
+
+function nextWallClockBoundaryDelayMs(
+  timeframe = '15',
+  settleBufferMs = BOUNDARY_SETTLE_BUFFER_MS
+) {
+  const intervalMs = BYBIT_TF_MS[String(timeframe)] || BYBIT_TF_MS['15'];
+  return nextIntervalBoundaryDelayMs(intervalMs, settleBufferMs);
+}
+
+function shouldAlignBoundaryToCandle() {
+  if (typeof config.BOUNDARY_SCAN_ALIGN_TO_CANDLE === 'boolean') {
+    return config.BOUNDARY_SCAN_ALIGN_TO_CANDLE;
+  }
+
+  return (
+    String(config.BOUNDARY_SCAN_ALIGN_TO_CANDLE || '')
+      .trim()
+      .toLowerCase() === 'true'
+  );
+}
+
+function getBoundaryScanIntervalMs() {
+  const configuredMs = Number(
+    config.BOUNDARY_SCAN_INTERVAL_MS || 15 * 60 * 1000
+  );
+
+  return Number.isFinite(configuredMs) && configuredMs >= 60 * 1000
+    ? configuredMs
+    : 15 * 60 * 1000;
+}
+
+function getEffectiveBoundaryIntervalMs() {
+  return shouldAlignBoundaryToCandle()
+    ? BYBIT_TF_MS[resolveBoundaryScanTimeframe()] || getBoundaryScanIntervalMs()
+    : getBoundaryScanIntervalMs();
+}
+
+function isTimestampOnDailyOpenSlot(tsMs) {
+  if (!isDailyOpenScanEnabled()) {
+    return false;
+  }
+
+  const remainder = tsMs % BYBIT_TF_MS.D;
+  return remainder < 20 * 1000 || BYBIT_TF_MS.D - remainder < 20 * 1000;
+}
+
+function isTimestampOnBoundarySlot(tsMs) {
+  if (!isBoundaryScanEnabled()) {
+    return false;
+  }
+
+  const intervalMs = Math.max(60 * 1000, getEffectiveBoundaryIntervalMs());
+  const remainder = tsMs % intervalMs;
+  return remainder < 20 * 1000 || intervalMs - remainder < 20 * 1000;
+}
+
+function nextSlotTimeMs(intervalMs, lastSlotMs = 0, nowMs = Date.now()) {
+  const safeIntervalMs = Math.max(
+    60 * 1000,
+    Number(intervalMs) || 15 * 60 * 1000
+  );
+  const currentBucketEnd =
+    (Math.floor(nowMs / safeIntervalMs) + 1) * safeIntervalMs;
+
+  if (lastSlotMs >= currentBucketEnd) {
+    return lastSlotMs + safeIntervalMs;
+  }
+
+  return currentBucketEnd;
+}
+
+function nextIntervalBoundaryDelayMs(
+  intervalMs,
+  settleBufferMs = BOUNDARY_SETTLE_BUFFER_MS
+) {
+  const nextBoundary = nextSlotTimeMs(intervalMs);
+  return Math.max(250, nextBoundary - Date.now() + settleBufferMs);
+}
+
+function isCloseLeastProfitableEnabled() {
+  if (typeof config.CLOSE_LEAST_PROFITABLE_ENABLED === 'boolean') {
+    return config.CLOSE_LEAST_PROFITABLE_ENABLED;
+  }
+
+  const raw = String(config.CLOSE_LEAST_PROFITABLE_ENABLED ?? 'false')
+    .trim()
+    .toLowerCase();
+
+  return raw === 'true' || raw === '1' || raw === 'yes' || raw === 'on';
+}
+
+function getCloseLeastProfitableMinsBeforeBoundary() {
+  const raw = Number(config.CLOSE_LEAST_PROFITABLE_MINS_BEFORE_BOUNDARY ?? 5);
+  return Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+async function runPreBoundaryCloseLeastProfitable(targetBoundaryMs) {
+  if (!isCloseLeastProfitableEnabled()) {
+    return null;
+  }
+
+  try {
+    const priceMap = new Map();
+    const trades = await listOpenTrades();
+    for (const trade of Array.isArray(trades) ? trades : []) {
+      const cached = marketDataCache.get(trade.symbol)?.data;
+      const price = Number(cached?.lastPrice || 0);
+      if (price > 0) {
+        priceMap.set(trade.symbol, price);
+      }
+    }
+
+    const result = await closeLeastProfitableTrade({
+      reason: 'close_least_profitable_pre_boundary',
+      priceMap
+    });
+
+    if (result?.closed) {
+      console.log(
+        `[strategyEngine] Pre-boundary close completed before ${new Date(targetBoundaryMs).toISOString()}: ` +
+          `${result.symbol} (${result.pnlPct}%)`
+      );
+    }
+
+    return result;
+  } catch (error) {
+    console.error(
+      '[strategyEngine] Pre-boundary closeLeastProfitableTrade failed:',
+      error.message
+    );
+    return null;
+  }
+}
+
+function scheduleNextBoundary() {
+  const intervalMs = getEffectiveBoundaryIntervalMs();
+  const targetBoundaryMs = nextSlotTimeMs(
+    intervalMs,
+    lastScheduledBoundarySlotMs
+  );
+  lastScheduledBoundarySlotMs = targetBoundaryMs;
+
+  if (isCloseLeastProfitableEnabled()) {
+    const minsBefore = getCloseLeastProfitableMinsBeforeBoundary();
+    const leadMs = Math.round(minsBefore * 60 * 1000);
+    if (
+      leadMs > 0 &&
+      leadMs < intervalMs &&
+      lastScheduledPreBoundaryCloseSlotMs !== targetBoundaryMs
+    ) {
+      const closeDelayMs = targetBoundaryMs - leadMs - Date.now();
+      if (closeDelayMs > 0) {
+        lastScheduledPreBoundaryCloseSlotMs = targetBoundaryMs;
+        const closeTimer = setTimeout(() => {
+          void runPreBoundaryCloseLeastProfitable(targetBoundaryMs);
+        }, closeDelayMs);
+        closeTimer.unref?.();
+      }
+    }
+  }
+
+  const delayMs = Math.max(
+    250,
+    targetBoundaryMs + BOUNDARY_SETTLE_BUFFER_MS - Date.now()
+  );
+
+  const timer = setTimeout(() => {
+    scheduleNextBoundary();
+    void runBoundaryScan({ scheduledBoundaryMs: targetBoundaryMs }).catch(
+      (error) => {
+        console.error('Scheduled boundary scan error:', error);
+      }
+    );
+  }, delayMs);
+
+  timer.unref?.();
+}
+
+function scheduleNextDailyOpenBoundary() {
+  const settleBuffer = Math.max(
+    1000,
+    Number(
+      config.DAILY_OPEN_SETTLE_BUFFER_MS ??
+        DAILY_OPEN_SETTLE_BUFFER_MS
+    )
+  );
+  const targetBoundaryMs = nextSlotTimeMs(
+    BYBIT_TF_MS.D,
+    lastScheduledDailyOpenSlotMs
+  );
+  lastScheduledDailyOpenSlotMs = targetBoundaryMs;
+
+  const delayMs = Math.max(
+    250,
+    targetBoundaryMs + settleBuffer - Date.now()
+  );
+
+  const timer = setTimeout(() => {
+    scheduleNextDailyOpenBoundary();
+    void runDailyOpenBoundaryScan({
+      scheduledBoundaryMs: targetBoundaryMs
+    }).catch((error) => {
+      console.error('Scheduled 1D open boundary scan error:', error);
+    });
+  }, delayMs);
+
+  timer.unref?.();
+}
+
+function scheduleNextMtf5mScan() {
+  const targetSlotMs = nextSlotTimeMs(
+    BYBIT_TF_MS['5'],
+    lastScheduledMtf5mSlotMs
+  );
+  lastScheduledMtf5mSlotMs = targetSlotMs;
+
+  const delayMs = Math.max(
+    250,
+    targetSlotMs + MTF_5M_SETTLE_BUFFER_MS - Date.now()
+  );
+
+  const timer = setTimeout(() => {
+    scheduleNextMtf5mScan();
+    void runMtf5mAlignmentScan({ scheduledSlotMs: targetSlotMs }).catch(
+      (error) => {
+        console.error('Scheduled 5m MTF alignment scan error:', error);
+      }
+    );
+  }, delayMs);
+
+  timer.unref?.();
+}
+
+async function performDailyCleanup() {
+  if (cleanupRunning) {
+    return;
+  }
+
+  const interval = Number(
+    config.DAILY_CLEANUP_INTERVAL_MS || 24 * 60 * 60 * 1000
+  );
+
+  if (Date.now() - lastCleanupAt < interval) {
+    return;
+  }
+
+  cleanupRunning = true;
+
+  try {
+    await purgeStaleCache();
+
+    if (typeof bybitWs
