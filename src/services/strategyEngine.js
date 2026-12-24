@@ -167,6 +167,7 @@ const bufferedKlines = new Map();
 const tradeCandidates = new Map();
 const pendingLiveRoots = new Map();
 const activeRoots = new Map();
+const sessionTradeOpenCountByKey = new Map();
 const evaluatingSymbols = new Set();
 const recheckAfterEvalSymbols = new Set();
 const recheckOptionsBySymbol = new Map();
@@ -269,6 +270,42 @@ function isMtf5mScanEnabled() {
 
 function getCurrentDailyOpenTime(nowMs = Date.now()) {
   return Math.floor(nowMs / BYBIT_TF_MS.D) * BYBIT_TF_MS.D;
+}
+
+function normalizeTrailingTimeframe(tf = 'D', fallback = 'D') {
+  const raw = String(tf || '').trim().toUpperCase();
+  const aliases = {
+    '5': '5',
+    '5M': '5',
+    '15': '15',
+    '15M': '15',
+    '60': '60',
+    '1H': '60',
+    '240': '240',
+    '4H': '240',
+    D: 'D',
+    '1D': 'D',
+    '24H': 'D'
+  };
+
+  if (aliases[raw]) {
+    return aliases[raw];
+  }
+
+  const fbRaw = String(fallback || 'D').trim().toUpperCase();
+  return aliases[fbRaw] || 'D';
+}
+
+function getTrailingTimeframes() {
+  const trailingTf = normalizeTrailingTimeframe(
+    config.TRAILING_STOP_TF || 'D',
+    'D'
+  );
+  const maTf = normalizeTrailingTimeframe(
+    config.TRAILING_MA_TF || trailingTf,
+    trailingTf
+  );
+  return { trailingTf, maTf };
 }
 
 function isOpenTradesEnabled() {
@@ -412,6 +449,100 @@ function dailySignalKey(signal) {
   return `${signal.symbol}:${Number(signal.dailyCandleTime || 0)}`;
 }
 
+function getMaxTradeOpensPerRootSession() {
+  const raw = config.MAX_CONSECUTIVE_ROOT_SIGNALS_1D;
+  if (raw === undefined || raw === null || raw === '') {
+    return 2;
+  }
+
+  const configured = Number(raw);
+  if (!Number.isFinite(configured)) {
+    return 2;
+  }
+
+  return Math.max(0, Math.trunc(configured));
+}
+
+function getRecommendationEventKey(signal) {
+  const base = `${RECOMMENDATION_PREFIX}:${dailySignalKey(signal)}`;
+  const flipTf =
+    signal?.latestFlippedBullishTimeframe ||
+    signal?.mtfLatestFlippedBullish ||
+    null;
+  const flipTime = Number(signal?.mtfLatestFlipCandleTime || 0);
+
+  if (flipTf && Number.isFinite(flipTime) && flipTime > 0) {
+    return `${base}:${flipTf}:${flipTime}`;
+  }
+
+  return `${base}:initial:0`;
+}
+
+async function loadSessionTradeOpenCount(symbol, dailyCandleTime) {
+  const cleanSymbol = String(symbol || '').trim();
+  const dayTime = Number(dailyCandleTime || 0);
+  const sessionKey = `${cleanSymbol}:${dayTime}`;
+
+  if (!cleanSymbol || !Number.isFinite(dayTime) || dayTime <= 0) {
+    return 0;
+  }
+
+  if (sessionTradeOpenCountByKey.has(sessionKey)) {
+    return sessionTradeOpenCountByKey.get(sessionKey);
+  }
+
+  const exactLegacyKey = `${RECOMMENDATION_PREFIX}:${sessionKey}`;
+  const eventKeyPrefix = `${exactLegacyKey}:%`;
+
+  try {
+    const result = await query(
+      `
+      SELECT COUNT(*)::int AS count
+      FROM scan_runs
+      WHERE symbol = $1
+        AND timeframe = 'D'
+        AND daily_candle_time = $2
+        AND (run_key = $3 OR run_key LIKE $4)
+      `,
+      [cleanSymbol, dayTime, exactLegacyKey, eventKeyPrefix]
+    );
+    const count = Math.max(0, Number(result?.rows?.[0]?.count || 0));
+    sessionTradeOpenCountByKey.set(sessionKey, count);
+    return count;
+  } catch (error) {
+    console.warn(
+      `[strategyEngine] Could not load session trade-open count for ${sessionKey}: ${error.message}`
+    );
+    return sessionTradeOpenCountByKey.get(sessionKey) || 0;
+  }
+}
+
+function incrementSessionTradeOpenCount(symbol, dailyCandleTime) {
+  const cleanSymbol = String(symbol || '').trim();
+  const dayTime = Number(dailyCandleTime || 0);
+  const sessionKey = `${cleanSymbol}:${dayTime}`;
+  if (!cleanSymbol || !Number.isFinite(dayTime) || dayTime <= 0) {
+    return 0;
+  }
+
+  const next = (sessionTradeOpenCountByKey.get(sessionKey) || 0) + 1;
+  sessionTradeOpenCountByKey.set(sessionKey, next);
+  return next;
+}
+
+function clearOldSessionTradeCounts(symbol, newDailyOpenTime) {
+  const prefix = `${String(symbol || '').trim()}:`;
+  const cutoff = Number(newDailyOpenTime || 0);
+
+  for (const key of sessionTradeOpenCountByKey.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    const dayTime = Number(key.slice(prefix.length));
+    if (Number.isFinite(dayTime) && dayTime < cutoff) {
+      sessionTradeOpenCountByKey.delete(key);
+    }
+  }
+}
+
 function persistentNotificationKey(type, signal) {
   if (type === ALIGNMENT_PREFIX) {
     const flipTf =
@@ -427,6 +558,10 @@ function persistentNotificationKey(type, signal) {
     }
 
     return parts.join(':');
+  }
+
+  if (type === RECOMMENDATION_PREFIX) {
+    return getRecommendationEventKey(signal);
   }
 
   return `${type}:${dailySignalKey(signal)}`;
@@ -1023,15 +1158,20 @@ async function flushTradeCandidateQueue() {
       }
 
       const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
-      const currentOpenTrades = await countOpenTrades();
+      const openTrades = await listOpenTrades();
+      const openSymbols = new Set(
+        (Array.isArray(openTrades) ? openTrades : []).map((trade) => trade.symbol)
+      );
       const availableSlots = Math.max(
         0,
-        maxOpenTrades - currentOpenTrades
+        maxOpenTrades - openSymbols.size
       );
 
       if (availableSlots <= 0) {
         continue;
       }
+
+      const maxTradeOpensPerRootSession = getMaxTradeOpensPerRootSession();
 
       const keyed = ranked.map((candidate) => ({
         ...candidate,
@@ -1041,13 +1181,45 @@ async function flushTradeCandidateQueue() {
         )
       }));
 
-      const sentFlags = await Promise.all(
-        keyed.map((item) => notificationWasSent(item.key))
-      );
+      const [sentFlags, sessionCounts] = await Promise.all([
+        Promise.all(keyed.map((item) => notificationWasSent(item.key))),
+        Promise.all(
+          keyed.map((item) =>
+            loadSessionTradeOpenCount(
+              item.signal.symbol,
+              item.signal.dailyCandleTime
+            )
+          )
+        )
+      ]);
 
       const eligibleBatch = keyed
         .filter((item, idx) => {
           if (sentFlags[idx]) {
+            return false;
+          }
+
+          if (openSymbols.has(item.signal.symbol)) {
+            return false;
+          }
+
+          const currentSessionCount = sessionCounts[idx];
+          if (
+            maxTradeOpensPerRootSession > 0 &&
+            currentSessionCount >= maxTradeOpensPerRootSession
+          ) {
+            return false;
+          }
+
+          const hasNewStrictFlip =
+            item.signal.mtfAlignmentFlip === true &&
+            Boolean(
+              item.signal.latestFlippedBullishTimeframe ||
+                item.signal.mtfLatestFlippedBullish
+            ) &&
+            Number(item.signal.mtfLatestFlipCandleTime) > 0;
+
+          if (currentSessionCount > 0 && !hasNewStrictFlip) {
             return false;
           }
 
@@ -1068,6 +1240,17 @@ async function flushTradeCandidateQueue() {
         tradeConcurrency,
         async ({ signal, market, key }) => {
           try {
+            const currentSessionCount = await loadSessionTradeOpenCount(
+              signal.symbol,
+              signal.dailyCandleTime
+            );
+            if (
+              maxTradeOpensPerRootSession > 0 &&
+              currentSessionCount >= maxTradeOpensPerRootSession
+            ) {
+              return;
+            }
+
             const plan = buildTradePlan(signal, market);
             const savedTrade = await ensureTradeFromSignal(
               signal,
@@ -1097,7 +1280,7 @@ async function flushTradeCandidateQueue() {
               ...(savedTrade?._orderId ? { orderId: savedTrade._orderId } : {})
             };
 
-            const result = await sendTelegramBlock(
+            await sendTelegramBlock(
               formatRecommendationTelegram({
                 symbol: signal.symbol,
                 action: 'open',
@@ -1118,14 +1301,16 @@ async function flushTradeCandidateQueue() {
               key
             );
 
-            if (result) {
-              await markNotificationSent(
-                key,
-                signal.symbol,
-                signal.dailyCandleTime,
-                signal.reason
-              );
-            }
+            await markNotificationSent(
+              key,
+              signal.symbol,
+              signal.dailyCandleTime,
+              signal.reason
+            );
+            incrementSessionTradeOpenCount(
+              signal.symbol,
+              signal.dailyCandleTime
+            );
           } catch (error) {
             console.error(
               `Trade candidate processing failed for ${signal.symbol}:`,
@@ -1367,6 +1552,11 @@ async function evaluateSymbol(
     let signal = null;
 
     try {
+      const sessionTradeOpenCount = await loadSessionTradeOpenCount(
+        symbol,
+        candidateRoot.dailyCandleTime
+      );
+
       signal = await evaluateSignal(
         symbol,
         {
@@ -1378,6 +1568,7 @@ async function evaluateSymbol(
           monitorActiveRoot: true,
           activeRootDailyCandleTime: candidateRoot.dailyCandleTime,
           activeRootReason: candidateRoot.root.reason,
+          sessionTradeOpenCount,
           tfArrivalSeq: {
             ...(lastKlineOpenSeqBySymbol.get(symbol) || {})
           }
@@ -1428,8 +1619,8 @@ async function evaluateSymbol(
 
       if (shouldQueueTrades()) {
         if (
-          signal.decision === 'accept' ||
-          signal.mtfAligned === true
+          signal.sessionTradeCapReached !== true &&
+          (signal.decision === 'accept' || signal.mtfAligned === true)
         ) {
           const freshTradeMarket = await getMarketDataSafe(symbol, {
             maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
@@ -1605,6 +1796,7 @@ async function handleKline(msg) {
   }
 
   if (isDailyTf && hasNewCandleOpen) {
+    clearOldSessionTradeCounts(details.symbol, latestOpenTime);
     const existingActive = activeRoots.get(details.symbol);
     if (
       existingActive &&
@@ -1700,12 +1892,16 @@ async function handleKline(msg) {
       });
     }
 
+    const { trailingTf, maTf } = getTrailingTimeframes();
+    const isTrailingOrMaTfEvent =
+      (hasNewCandleOpen || hasConfirmedCandle) &&
+      (details.timeframe === trailingTf || details.timeframe === maTf);
     const syncIntraday =
       config.SYNC_TRADES_ON_INTRADAY_KLINE === true ||
       String(config.SYNC_TRADES_ON_INTRADAY_KLINE || '')
         .toLowerCase() === 'true';
 
-    if (isDailyTf || syncIntraday) {
+    if (isDailyTf || isTrailingOrMaTfEvent || syncIntraday) {
       void syncOpenTradesFromMarket();
     }
   } catch (error) {
@@ -2957,6 +3153,8 @@ async function syncOpenTradesFromMarket() {
 
   try {
     const trades = await listOpenTrades();
+    const { trailingTf, maTf } = getTrailingTimeframes();
+    const sameTf = maTf === trailingTf;
 
     await mapWithConcurrency(
       trades,
@@ -2965,10 +3163,14 @@ async function syncOpenTradesFromMarket() {
       ),
       async (trade) => {
         try {
-          const [marketData, dailyCandles] = await Promise.all([
-            getMarketDataSafe(trade.symbol),
-            getCandles(trade.symbol, 'D')
-          ]);
+          const [marketData, trailingCandles, separateMaCandles] =
+            await Promise.all([
+              getMarketDataSafe(trade.symbol),
+              getCandles(trade.symbol, trailingTf),
+              sameTf
+                ? Promise.resolve(null)
+                : getCandles(trade.symbol, maTf)
+            ]);
 
           const currentPrice = Number(marketData.lastPrice || 0);
 
@@ -2976,7 +3178,12 @@ async function syncOpenTradesFromMarket() {
             await updateTradeFromMarket(
               trade.symbol,
               currentPrice,
-              dailyCandles
+              trailingCandles,
+              {
+                maCandles: sameTf ? trailingCandles : separateMaCandles,
+                trailingTimeframe: trailingTf,
+                maTimeframe: maTf
+              }
             );
           }
         } catch (error) {
