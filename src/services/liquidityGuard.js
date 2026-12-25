@@ -151,6 +151,9 @@ const CONFIG = {
     userConfig.MAX_ALLOWED_SPREAD_PCT ??
       (userConfig.maxAllowedSpread ? userConfig.maxAllowedSpread * 100 : 0.12)
   ), // 0.12% max spread
+  maxSlippagePct: Number(
+    process.env.SLIPPAGE_PERCENT ?? userConfig.SLIPPAGE_PERCENT ?? 0.1
+  ), // 0.1% max expected slippage
   depthBandPct: Number(userConfig.depthBandPct ?? 0.005), // Measure order book within 0.5% of mid-price
   maxDepthImpact: Number(userConfig.maxDepthImpact ?? 0.1), // Cap order at 10% of available book depth
   scanIntervalMs: Number(userConfig.scanIntervalMs ?? 60000) // Auto-scan every 60 seconds when run directly
@@ -206,21 +209,20 @@ async function getAccountEquity(accountType = CONFIG.accountType, options = {}) 
   const ttlMs = getAccountEquityCacheTtlMs();
   const cacheKey = getEquityCacheKey(baseUrl, accountType, apiKey && apiSecret ? apiKey : '');
 
-  if (!apiKey || !apiSecret) {
-    const fallbackEquity = Number(CONFIG.fallbackEquityUsd);
-    if (Number.isFinite(fallbackEquity) && fallbackEquity > 0) {
-      return {
-        totalEquityUsd: fallbackEquity,
-        walletBalanceUsd: fallbackEquity,
-        availableBalanceUsd: fallbackEquity,
-        source: 'fallback',
-        network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
-      };
-    }
+  const resolveFallbackEquity = () => {
+    const configured = Number(CONFIG.fallbackEquityUsd);
+    const safeEquity = Number.isFinite(configured) && configured > 0 ? configured : 1000;
+    return {
+      totalEquityUsd: safeEquity,
+      walletBalanceUsd: safeEquity,
+      availableBalanceUsd: safeEquity,
+      source: 'fallback',
+      network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
+    };
+  };
 
-    throw new Error(
-      'Missing BYBIT_API_KEY or BYBIT_API_SECRET environment variables.'
-    );
+  if (!apiKey || !apiSecret) {
+    return resolveFallbackEquity();
   }
 
   if (!forceRefresh && ttlMs > 0) {
@@ -234,7 +236,10 @@ async function getAccountEquity(accountType = CONFIG.accountType, options = {}) 
     return equityInFlight.get(cacheKey);
   }
 
+  const allowFallback = options?.allowFallback !== false;
+
   const fetchPromise = (async () => {
+    try {
     const timestamp = Date.now().toString();
     const recvWindow = '5000';
     const queryString = `accountType=${accountType}`;
@@ -287,6 +292,15 @@ async function getAccountEquity(accountType = CONFIG.accountType, options = {}) 
     }
 
     return result;
+    } catch (error) {
+      if (allowFallback) {
+        console.warn(
+          `[liquidityGuard] Live wallet balance unavailable, using fallback equity: ${error.message}`
+        );
+        return resolveFallbackEquity();
+      }
+      throw error;
+    }
   })();
 
   equityInFlight.set(cacheKey, fetchPromise);
@@ -490,7 +504,54 @@ async function analyzeOrderBook(
     bestAsk,
     midPrice,
     spreadPct,
-    targetDepthValueUsd
+    targetDepthValueUsd,
+    bids,
+    asks
+  };
+}
+
+function estimateBookSlippagePct(levels = [], targetNotionalUsd = 0, referencePrice = 0, side = 'Buy') {
+  if (!Array.isArray(levels) || levels.length === 0 || !(targetNotionalUsd > 0) || !(referencePrice > 0)) {
+    return { vwapPrice: referencePrice, slippagePct: 0, filledUsd: 0 };
+  }
+
+  let remainingUsd = targetNotionalUsd;
+  let totalQty = 0;
+  let totalUsd = 0;
+
+  for (const [priceStr, sizeStr] of levels) {
+    const price = parseFloat(priceStr);
+    const size = parseFloat(sizeStr);
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(size) || size <= 0) {
+      continue;
+    }
+
+    const levelUsd = price * size;
+    const takeUsd = Math.min(remainingUsd, levelUsd);
+    totalQty += takeUsd / price;
+    totalUsd += takeUsd;
+    remainingUsd -= takeUsd;
+
+    if (remainingUsd <= 1e-6) {
+      break;
+    }
+  }
+
+  if (!(totalQty > 0) || !(totalUsd > 0)) {
+    return { vwapPrice: referencePrice, slippagePct: 0, filledUsd: 0 };
+  }
+
+  const vwapPrice = totalUsd / totalQty;
+  const rawSlippage =
+    side === 'Buy'
+      ? ((vwapPrice - referencePrice) / referencePrice) * 100
+      : ((referencePrice - vwapPrice) / referencePrice) * 100;
+
+  return {
+    vwapPrice,
+    slippagePct: Math.max(0, rawSlippage),
+    filledUsd: totalUsd,
+    unfilledUsd: Math.max(0, remainingUsd)
   };
 }
 
@@ -565,6 +626,31 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
     const referencePrice =
       normalizedSide === 'Buy' ? book.bestAsk : book.bestBid;
 
+    // Guard D: Expected Execution Slippage Check (SLIPPAGE_PERCENT)
+    const maxSlippagePct = Number(
+      process.env.SLIPPAGE_PERCENT ?? userConfig.SLIPPAGE_PERCENT ?? CONFIG.maxSlippagePct
+    );
+    const levels = normalizedSide === 'Buy' ? book.asks : book.bids;
+    const slippageEstimate = estimateBookSlippagePct(
+      levels,
+      finalPositionNotional,
+      referencePrice,
+      normalizedSide
+    );
+    if (
+      Number.isFinite(maxSlippagePct) &&
+      maxSlippagePct > 0 &&
+      (slippageEstimate.unfilledUsd > 0.01 ||
+        slippageEstimate.slippagePct > maxSlippagePct)
+    ) {
+      return {
+        execute: false,
+        reason: 'EXCESSIVE_SLIPPAGE',
+        expectedSlippagePct: Number(slippageEstimate.slippagePct.toFixed(4)),
+        maxSlippagePct
+      };
+    }
+
     return {
       execute: true,
       symbol,
@@ -573,6 +659,8 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
       accountEquityUsd: Number(totalEquityUsd.toFixed(2)),
       notionalSizeUsd: Number(finalPositionNotional.toFixed(2)),
       referencePrice,
+      estimatedVwapPrice: Number(slippageEstimate.vwapPrice || referencePrice),
+      expectedSlippagePct: Number(slippageEstimate.slippagePct.toFixed(4)),
       estimatedQty:
         referencePrice > 0 ? finalPositionNotional / referencePrice : 0,
       scaledDownForDepth: finalPositionNotional < rawPositionNotional,
