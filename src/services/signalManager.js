@@ -20,6 +20,7 @@ const DEBUG_SYMBOLS = new Set([
 
 const lastMtfSnapshots = new Map();
 const tvRatingCacheBySymbol = new Map();
+const loggedSessionCapKeys = new Set();
 
 const EQUITY_CACHE_TTL_MS = Math.max(
   500,
@@ -31,11 +32,51 @@ const TV_RATING_CACHE_TTL_MS = Math.max(
   Number(config.TV_RATING_CACHE_TTL_MS || 60000)
 );
 
+const EQUITY_FAIL_COOLDOWN_MS = Math.max(
+  5000,
+  Number(config.ACCOUNT_EQUITY_FAIL_COOLDOWN_MS || 30000)
+);
+
 let cachedEquity = {
   totalEquityUsd: null,
+  source: null,
   fetchedAt: 0,
+  failedAt: 0,
   inFlight: null
 };
+
+function getFallbackEquityUsd() {
+  const candidates = [
+    process.env.FALLBACK_ACCOUNT_EQUITY_USD,
+    config.FALLBACK_ACCOUNT_EQUITY_USD,
+    config.DEFAULT_ACCOUNT_EQUITY_USD,
+    liquidityConfig?.fallbackEquityUsd,
+    1000
+  ];
+
+  for (const raw of candidates) {
+    const num = Number(raw);
+    if (Number.isFinite(num) && num > 0) {
+      return num;
+    }
+  }
+
+  return 1000;
+}
+
+function getMaxConsecutiveRootSignals1d() {
+  const raw = config.MAX_CONSECUTIVE_ROOT_SIGNALS_1D;
+  if (raw === undefined || raw === null || raw === '') {
+    return 2;
+  }
+
+  const configured = Number(raw);
+  if (!Number.isFinite(configured)) {
+    return 2;
+  }
+
+  return Math.max(0, Math.trunc(configured));
+}
 
 async function getCachedAccountEquity() {
   const now = Date.now();
@@ -45,7 +86,20 @@ async function getCachedAccountEquity() {
     cachedEquity.totalEquityUsd > 0 &&
     now - cachedEquity.fetchedAt < EQUITY_CACHE_TTL_MS
   ) {
-    return { totalEquityUsd: cachedEquity.totalEquityUsd };
+    return {
+      totalEquityUsd: cachedEquity.totalEquityUsd,
+      source: cachedEquity.source || 'live'
+    };
+  }
+
+  if (
+    cachedEquity.failedAt > 0 &&
+    now - cachedEquity.failedAt < EQUITY_FAIL_COOLDOWN_MS
+  ) {
+    return {
+      totalEquityUsd: getFallbackEquityUsd(),
+      source: 'fallback'
+    };
   }
 
   if (cachedEquity.inFlight) {
@@ -58,11 +112,22 @@ async function getCachedAccountEquity() {
       const equity = Number(res?.totalEquityUsd);
 
       if (Number.isFinite(equity) && equity > 0) {
+        const source = res?.source === 'fallback' ? 'fallback' : 'live';
         cachedEquity.totalEquityUsd = equity;
+        cachedEquity.source = source;
         cachedEquity.fetchedAt = Date.now();
+        cachedEquity.failedAt = 0;
+        return { totalEquityUsd: equity, source };
       }
 
-      return res;
+      cachedEquity.failedAt = Date.now();
+      return { totalEquityUsd: getFallbackEquityUsd(), source: 'fallback' };
+    } catch (error) {
+      cachedEquity.failedAt = Date.now();
+      console.warn(
+        `[signalManager] Live equity unavailable, using fallback equity: ${error.message}`
+      );
+      return { totalEquityUsd: getFallbackEquityUsd(), source: 'fallback' };
     } finally {
       cachedEquity.inFlight = null;
     }
@@ -387,52 +452,71 @@ async function evaluateLiquiditySafe(
   currentPrice,
   ticker
 ) {
-  let liquidity = {
-    valid: false,
-    reason: 'Live account equity unavailable'
-  };
+  let totalEquityUsd = getFallbackEquityUsd();
+  let equitySource = 'fallback';
 
   try {
-    const { totalEquityUsd } =
-      await getCachedAccountEquity();
+    const equityRes = await getCachedAccountEquity();
+    const numericEquity = Number(equityRes?.totalEquityUsd);
 
-    if (
-      Number.isFinite(totalEquityUsd) &&
-      totalEquityUsd > 0
-    ) {
-      const targetPositionUsd =
-        (totalEquityUsd *
-          liquidityConfig.riskPercentage) /
-        liquidityConfig.stopLossPercentage;
-
-      liquidity = checkLiquidity(
-        {
-          symbol,
-          lastPrice: currentPrice,
-          volume24hUsd: Number(
-            ticker?.volume24hUsd ||
-              ticker?.turnover24h ||
-              0
-          ),
-          spreadPct: Number(
-            ticker?.spreadPct ||
-              0
-          ),
-          topOfBookDepthUsd: Number(
-            ticker?.topOfBookDepthUsd ||
-              0
-          )
-        },
-        targetPositionUsd
-      );
+    if (Number.isFinite(numericEquity) && numericEquity > 0) {
+      totalEquityUsd = numericEquity;
+      equitySource = equityRes?.source === 'live' ? 'live' : 'fallback';
     }
   } catch (error) {
     console.warn(
-      `[signalManager] Equity/liquidity check skipped for ${symbol}: ${error.message}`
+      `[signalManager] Equity lookup failed for ${symbol}, using fallback $${totalEquityUsd}: ${error.message}`
     );
   }
 
-  return liquidity;
+  try {
+    const riskPct =
+      Number(liquidityConfig?.riskPercentage) > 0
+        ? Number(liquidityConfig.riskPercentage)
+        : 0.01;
+    const slPct =
+      Number(liquidityConfig?.stopLossPercentage) > 0
+        ? Number(liquidityConfig.stopLossPercentage)
+        : 0.015;
+    const targetPositionUsd = (totalEquityUsd * riskPct) / slPct;
+
+    const checked = checkLiquidity(
+      {
+        symbol,
+        lastPrice: currentPrice,
+        volume24hUsd: Number(
+          ticker?.volume24hUsd ||
+            ticker?.turnover24h ||
+            0
+        ),
+        spreadPct: Number(
+          ticker?.spreadPct ||
+            0
+        ),
+        topOfBookDepthUsd: Number(
+          ticker?.topOfBookDepthUsd ||
+            0
+        )
+      },
+      targetPositionUsd
+    );
+
+    return {
+      ...checked,
+      equitySource,
+      equityUsd: totalEquityUsd
+    };
+  } catch (error) {
+    console.warn(
+      `[signalManager] Liquidity check failed for ${symbol}: ${error.message}`
+    );
+    return {
+      valid: false,
+      reason: 'liquidity_check_error',
+      equitySource,
+      equityUsd: totalEquityUsd
+    };
+  }
 }
 
 function normalizeTvRating(raw) {
@@ -640,15 +724,17 @@ async function evaluateSignal(
       ? cachedSnapshot
       : null;
 
-  const mtfInput = Object.fromEntries(
-    REQUIRED_MTF_TFS.map((tf) => [tf, sortCandlesAsc(candlesByTf[tf] || [])])
-  );
+  const mtfInput = {};
+  for (const tf of REQUIRED_MTF_TFS) {
+    mtfInput[tf] = sortCandlesAsc(candlesByTf[tf] || []);
+  }
 
   const mtf = evaluateMtfAlignment(
     mtfInput,
     previousSnapshot,
     {
-      tfArrivalSeq: options.tfArrivalSeq || {}
+      tfArrivalSeq: options.tfArrivalSeq || {},
+      mtfTimeframes: REQUIRED_MTF_TFS
     }
   );
 
@@ -680,10 +766,56 @@ async function evaluateSignal(
   const tvAvailable =
     tvRating?.available === true && Number.isFinite(numericTvScore);
 
-  const decision = mtf.aligned && liquidity.valid ? 'accept' : 'monitor';
-
   const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
   const latestFlipTime = mtf.latestFlipCandleTime || null;
+
+  const maxTradeOpensPerRootSession = getMaxConsecutiveRootSignals1d();
+  const rawSessionCount = Number(options.sessionTradeOpenCount);
+  const sessionTradeOpenCount =
+    Number.isFinite(rawSessionCount) && rawSessionCount >= 0
+      ? Math.trunc(rawSessionCount)
+      : 0;
+  const isNewStrictMtfFlip =
+    mtf.alignmentFlip === true &&
+    Boolean(latestFlippedTf) &&
+    Number(latestFlipTime) > 0;
+  const sessionTradeCapReached =
+    maxTradeOpensPerRootSession > 0 &&
+    sessionTradeOpenCount >= maxTradeOpensPerRootSession;
+  const requiresNewMtfFlip = sessionTradeOpenCount > 0;
+  const blockedAwaitingNewFlip =
+    !sessionTradeCapReached && requiresNewMtfFlip && !isNewStrictMtfFlip;
+  const tradeBlockReason = sessionTradeCapReached
+    ? `trade-open count ${sessionTradeOpenCount} reached MAX_CONSECUTIVE_ROOT_SIGNALS_1D=${maxTradeOpensPerRootSession} for active 1D root session`
+    : blockedAwaitingNewFlip
+      ? 'awaiting a new MTF MACD histogram flip from previous closed red to current open positive'
+      : null;
+
+  if (
+    sessionTradeCapReached &&
+    mtf.aligned &&
+    liquidity.valid &&
+    isNewStrictMtfFlip
+  ) {
+    const logKey = `${symbol}:${dailyCandleTime}:${sessionTradeOpenCount}`;
+    if (!loggedSessionCapKeys.has(logKey)) {
+      if (loggedSessionCapKeys.size > 5000) {
+        loggedSessionCapKeys.clear();
+      }
+      loggedSessionCapKeys.add(logKey);
+      console.log(
+        `[signalManager] Trade entry blocked for ${symbol}: ${tradeBlockReason}`
+      );
+    }
+  }
+
+  const decision =
+    mtf.aligned &&
+    liquidity.valid &&
+    !sessionTradeCapReached &&
+    !blockedAwaitingNewFlip
+      ? 'accept'
+      : 'monitor';
 
   const signal = {
     symbol,
@@ -698,6 +830,14 @@ async function evaluateSignal(
     openAboveMa7: openAndPriceAboveMa7,
     priceAboveMa7:
       ma7 !== null && Number.isFinite(ma7) ? currentPrice > ma7 : false,
+
+    sessionTradeOpenCount,
+    maxTradeOpensPerRootSession,
+    maxConsecutiveRootSignals1d: maxTradeOpensPerRootSession,
+    sessionTradeCapReached,
+    requiresNewMtfFlip,
+    isNewStrictMtfFlip,
+    tradeBlockReason,
 
     customScore: customRating.score,
     customScoreLabel: customRating.label,
@@ -745,5 +885,6 @@ async function evaluateSignal(
 
 module.exports = {
   evaluateSignal,
-  detectDailyRootSignal
+  detectDailyRootSignal,
+  getMaxConsecutiveRootSignals1d
 };
