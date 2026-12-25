@@ -392,7 +392,7 @@ function isAlignmentAlertRequireAccept() {
   return readBoolEnv(
     config.ALIGNMENT_ALERT_REQUIRE_ACCEPT ??
       process.env.ALIGNMENT_ALERT_REQUIRE_ACCEPT,
-    hasLiveAccountConfig()
+    false
   );
 }
 
@@ -400,7 +400,7 @@ function isAlignmentAlertRequireLiquidity() {
   return readBoolEnv(
     config.ALIGNMENT_ALERT_REQUIRE_LIQUIDITY ??
       process.env.ALIGNMENT_ALERT_REQUIRE_LIQUIDITY,
-    hasLiveAccountConfig()
+    false
   );
 }
 
@@ -408,7 +408,7 @@ function isAlignmentAlertRequireMinTvScore() {
   return readBoolEnv(
     config.ALIGNMENT_ALERT_REQUIRE_MIN_TV_SCORE ??
       process.env.ALIGNMENT_ALERT_REQUIRE_MIN_TV_SCORE,
-    true
+    false
   );
 }
 
@@ -1146,13 +1146,23 @@ function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
     return false;
   }
 
-  // Quality gates: apply to both fresh root discoveries and repeat strict-flip alerts
-  if (isAlignmentAlertRequireAccept() && signal.decision !== 'accept') {
+  // Quality gates: apply to both fresh root discoveries and repeat strict-flip alerts.
+  // Never block alerts solely because private account equity was unavailable.
+  const equityUnavailable =
+    signal.liquidity?.valid !== true &&
+    /equity unavailable/i.test(String(signal.liquidity?.reason || ''));
+
+  if (
+    isAlignmentAlertRequireAccept() &&
+    !equityUnavailable &&
+    signal.decision !== 'accept'
+  ) {
     return false;
   }
 
   if (
     isAlignmentAlertRequireLiquidity() &&
+    !equityUnavailable &&
     signal.liquidity?.valid !== true
   ) {
     return false;
@@ -1553,16 +1563,20 @@ async function evaluateSymbol(
   } = {}
 ) {
   if (evaluatingSymbols.has(symbol)) {
-    // Only queue a follow-up recheck if a new discoveredRoot arrived;
-    // skip overlapping duplicate triggers for the same candle open.
-    if (sendAlerts && startupReady && discoveredRoot?.newlyDiscovered === true) {
-      pendingDiscoveredRootBySymbol.set(
-        symbol,
-        mergeDiscoveredRoots(
-          pendingDiscoveredRootBySymbol.get(symbol),
-          discoveredRoot
-        )
-      );
+    // Only queue a follow-up recheck for a new discoveredRoot or a post-grace
+    // scan (skipFreshBucketGraceMs === 0); skip duplicate overlapping triggers.
+    const shouldRecheck =
+      discoveredRoot?.newlyDiscovered === true || skipFreshBucketGraceMs === 0;
+    if (sendAlerts && startupReady && shouldRecheck) {
+      if (discoveredRoot) {
+        pendingDiscoveredRootBySymbol.set(
+          symbol,
+          mergeDiscoveredRoots(
+            pendingDiscoveredRootBySymbol.get(symbol),
+            discoveredRoot
+          )
+        );
+      }
 
       const prevOpts = recheckOptionsBySymbol.get(symbol);
       recheckOptionsBySymbol.set(symbol, {
@@ -1725,7 +1739,9 @@ async function evaluateSymbol(
       };
     }
 
-    lastEvaluatedMtfBucketBySymbol.set(symbol, getCurrentMtfScanBucket());
+    if (skipFreshBucketGraceMs === 0) {
+      lastEvaluatedMtfBucketBySymbol.set(symbol, getCurrentMtfScanBucket());
+    }
     await recordSignal(signal);
 
     if (sendAlerts) {
