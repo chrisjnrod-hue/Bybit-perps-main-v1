@@ -184,11 +184,11 @@ const DAILY_REFRESH_COOLDOWN_MS = Math.max(
   500,
   Number(config.DAILY_REFRESH_COOLDOWN_MS ?? 3000)
 );
-const DEFAULT_SCAN_CONCURRENCY = 12;
-const DEFAULT_DISPATCH_CONCURRENCY = 6;
+const DEFAULT_SCAN_CONCURRENCY = 16;
+const DEFAULT_DISPATCH_CONCURRENCY = 8;
 const DEFAULT_TRADE_CONCURRENCY = 4;
 const DEFAULT_SEED_CONCURRENCY = 4;
-const SUMMARY_CHUNK_INTERVAL_MS = 350;
+const SUMMARY_CHUNK_INTERVAL_MS = 200;
 
 const ROOT_DEBUG_SYMBOLS = new Set([
   'TRUSTUSDT',
@@ -239,6 +239,7 @@ const lastSeenCandleByKey = new Map();
 const lastDailyDbWriteAtBySymbol = new Map();
 const mtfRefreshCooldownByKey = new Map();
 const dailyRefreshCooldownBySymbol = new Map();
+const lastEvaluatedMtfBucketBySymbol = new Map();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -368,6 +369,56 @@ function isAlignmentConfirmationAlertEnabled() {
     .toLowerCase();
 
   return raw !== 'false' && raw !== '0' && raw !== 'no' && raw !== 'off';
+}
+
+function readBoolEnv(value, fallback = true) {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return fallback;
+  }
+  const raw = String(value).trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(raw)) {
+    return true;
+  }
+  if (['false', '0', 'no', 'off'].includes(raw)) {
+    return false;
+  }
+  return fallback;
+}
+
+function isAlignmentAlertRequireAccept() {
+  return readBoolEnv(
+    config.ALIGNMENT_ALERT_REQUIRE_ACCEPT ??
+      process.env.ALIGNMENT_ALERT_REQUIRE_ACCEPT,
+    hasLiveAccountConfig()
+  );
+}
+
+function isAlignmentAlertRequireLiquidity() {
+  return readBoolEnv(
+    config.ALIGNMENT_ALERT_REQUIRE_LIQUIDITY ??
+      process.env.ALIGNMENT_ALERT_REQUIRE_LIQUIDITY,
+    hasLiveAccountConfig()
+  );
+}
+
+function isAlignmentAlertRequireMinTvScore() {
+  return readBoolEnv(
+    config.ALIGNMENT_ALERT_REQUIRE_MIN_TV_SCORE ??
+      process.env.ALIGNMENT_ALERT_REQUIRE_MIN_TV_SCORE,
+    true
+  );
+}
+
+function isTradingViewRatingEnabled() {
+  return readBoolEnv(config.TRADINGVIEW_RATING_ENABLED, true);
+}
+
+function getCurrentMtfScanBucket(nowMs = Date.now()) {
+  const safeBaseMs = Math.max(60 * 1000, Number(MTF_SCAN_BASE_MS) || 5 * 60 * 1000);
+  return Math.floor(nowMs / safeBaseMs);
 }
 
 function getMaxRootSignalsPerSymbol() {
@@ -742,7 +793,7 @@ async function fetchKlinesWithRetry(
       const list = Array.isArray(candles) ? candles : [];
 
       if (requireNonEmpty && list.length === 0 && attempt < maxAttempts) {
-        await delay(300 * attempt);
+        await delay(200 * attempt);
         continue;
       }
 
@@ -751,7 +802,7 @@ async function fetchKlinesWithRetry(
       lastError = error;
 
       if (attempt < maxAttempts) {
-        await delay(300 * attempt);
+        await delay(200 * attempt);
       }
     }
   }
@@ -1095,6 +1146,33 @@ function shouldEmitMtfAlignmentAlert(signal, rootDiscovered = false) {
     return false;
   }
 
+  // Quality gates: apply to both fresh root discoveries and repeat strict-flip alerts
+  if (isAlignmentAlertRequireAccept() && signal.decision !== 'accept') {
+    return false;
+  }
+
+  if (
+    isAlignmentAlertRequireLiquidity() &&
+    signal.liquidity?.valid !== true
+  ) {
+    return false;
+  }
+
+  if (isAlignmentAlertRequireMinTvScore() && isTradingViewRatingEnabled()) {
+    const minTvScore = Number(
+      config.MIN_TV_SCORE ?? config.MIN_TV_RATING ?? 0.49
+    );
+    const hasScore =
+      signal.tvScoreAvailable === true &&
+      signal.tvScore !== null &&
+      signal.tvScore !== undefined &&
+      Number.isFinite(Number(signal.tvScore));
+
+    if (!hasScore || Number(signal.tvScore) < minTvScore) {
+      return false;
+    }
+  }
+
   if (rootDiscovered) {
     return true;
   }
@@ -1434,7 +1512,7 @@ async function flushLiveRootSummaryQueue() {
   const tvRatingsBySymbol = await prewarmTradingViewRatings(unseenRoots, {
     timeoutMs: TV_SUMMARY_WAIT_MS,
     ignoreUnavailableCache: true,
-    retryMissing: true
+    retryMissing: false
   });
   const enrichedRoots = attachTvRatingsToRoots(unseenRoots, tvRatingsBySymbol);
 
@@ -1475,16 +1553,16 @@ async function evaluateSymbol(
   } = {}
 ) {
   if (evaluatingSymbols.has(symbol)) {
-    if (sendAlerts && startupReady) {
-      if (discoveredRoot) {
-        pendingDiscoveredRootBySymbol.set(
-          symbol,
-          mergeDiscoveredRoots(
-            pendingDiscoveredRootBySymbol.get(symbol),
-            discoveredRoot
-          )
-        );
-      }
+    // Only queue a follow-up recheck if a new discoveredRoot arrived;
+    // skip overlapping duplicate triggers for the same candle open.
+    if (sendAlerts && startupReady && discoveredRoot?.newlyDiscovered === true) {
+      pendingDiscoveredRootBySymbol.set(
+        symbol,
+        mergeDiscoveredRoots(
+          pendingDiscoveredRootBySymbol.get(symbol),
+          discoveredRoot
+        )
+      );
 
       const prevOpts = recheckOptionsBySymbol.get(symbol);
       recheckOptionsBySymbol.set(symbol, {
@@ -1647,6 +1725,7 @@ async function evaluateSymbol(
       };
     }
 
+    lastEvaluatedMtfBucketBySymbol.set(symbol, getCurrentMtfScanBucket());
     await recordSignal(signal);
 
     if (sendAlerts) {
@@ -2218,7 +2297,7 @@ async function sendSummaryChunksSequential(chunks, batchKey) {
     const dedupeKey = `${batchKey}:chunk:${index}`;
     let delivered = false;
 
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
         const sent = await sendTelegramBlock(chunk, dedupeKey);
 
@@ -2228,13 +2307,13 @@ async function sendSummaryChunksSequential(chunks, batchKey) {
         }
       } catch (error) {
         console.error(
-          `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} failed (attempt ${attempt}/4):`,
+          `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} failed (attempt ${attempt}/3):`,
           error.message
         );
       }
 
-      if (attempt < 4) {
-        await delay(600 * attempt);
+      if (attempt < 3) {
+        await delay(250 * attempt);
       }
     }
 
@@ -2708,7 +2787,7 @@ async function sendSummaryWithTvAndDispatch(
     tvRatingsBySymbol = await prewarmTradingViewRatings(targetSummary, {
       timeoutMs: TV_SUMMARY_WAIT_MS,
       ignoreUnavailableCache: true,
-      retryMissing: true
+      retryMissing: false
     });
     const summarySymbols = new Set(
       targetSummary.map((root) => String(root?.symbol || '').trim().toUpperCase())
@@ -2723,25 +2802,34 @@ async function sendSummaryWithTvAndDispatch(
         timeoutMs: TV_PREWARM_WAIT_MS
       });
     }
-    await sendRootSummary(
-      attachTvRatingsToRoots(targetSummary, tvRatingsBySymbol),
-      scanType,
-      { scanStartedAt, alreadyFilteredUnseen: scanType !== 'startup' }
-    );
+    await Promise.all([
+      sendRootSummary(
+        attachTvRatingsToRoots(targetSummary, tvRatingsBySymbol),
+        scanType,
+        { scanStartedAt, alreadyFilteredUnseen: scanType !== 'startup' }
+      ),
+      dispatchRoots(roots, {
+        skipPrewarm: true,
+        tvRatingsBySymbol
+      })
+    ]);
   } else {
-    [, tvRatingsBySymbol] = await Promise.all([
+    await Promise.all([
       sendRootSummary([], scanType, {
         scanStartedAt,
         alreadyFilteredUnseen: scanType !== 'startup'
       }),
-      prewarmTradingViewRatings(roots)
+      prewarmTradingViewRatings(roots, {
+        timeoutMs: TV_PREWARM_WAIT_MS,
+        retryMissing: false
+      }).then((map) =>
+        dispatchRoots(roots, {
+          skipPrewarm: true,
+          tvRatingsBySymbol: map
+        })
+      )
     ]);
   }
-
-  await dispatchRoots(roots, {
-    skipPrewarm: true,
-    tvRatingsBySymbol
-  });
 }
 
 async function runInitialScan(symbolList) {
@@ -2918,9 +3006,14 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
 }
 
 async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
-  // Runs in parallel with boundary scans so no 5m MTF alignment alert is missed.
-  // Still skips initial startup scan (!startupReady) and daily-open (00:00 UTC) scans.
-  if (!startupReady || mtf5mScanRunning || dailyOpenScanRunning) {
+  // Skip when startup isn't ready or when a boundary/daily-open scan is active
+  // to avoid overlapping evaluations and duplicate REST/TradingView traffic.
+  if (
+    !startupReady ||
+    mtf5mScanRunning ||
+    dailyOpenScanRunning ||
+    boundaryScanRunning
+  ) {
     return;
   }
 
@@ -2934,7 +3027,13 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
     return;
   }
 
-  const activeEntries = [...activeRoots.entries()];
+  const currentBucket = getCurrentMtfScanBucket(slotMs);
+  const activeEntries = [...activeRoots.entries()].filter(([symbol]) => {
+    if (evaluatingSymbols.has(symbol)) {
+      return false;
+    }
+    return lastEvaluatedMtfBucketBySymbol.get(symbol) !== currentBucket;
+  });
 
   if (activeEntries.length === 0) {
     return;
@@ -2944,11 +3043,10 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
   const runStartWall = Date.now();
 
   try {
-    // Non-blocking warm-up so TradingView requests deduplicate in-flight
-    // without stalling fast MTF alignment checks for aligned symbols.
+    // Non-blocking warm-up only for symbols still needing evaluation this bucket
     void prewarmTradingViewRatings(
       activeEntries.map(([symbol]) => symbol),
-      { timeoutMs: TV_PREWARM_WAIT_MS }
+      { timeoutMs: TV_PREWARM_WAIT_MS, retryMissing: false }
     );
 
     const concurrency = Math.max(
@@ -2960,7 +3058,7 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
       activeEntries,
       concurrency,
       async ([symbol, entry]) => {
-        if (dailyOpenScanRunning) {
+        if (dailyOpenScanRunning || boundaryScanRunning) {
           return;
         }
         try {
