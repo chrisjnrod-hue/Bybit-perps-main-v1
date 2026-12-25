@@ -79,6 +79,19 @@ function resolveBybitBaseUrl(cfg = userConfig) {
     String(rawTestnet || '').trim().toLowerCase() === 'true' ||
     String(rawTestnet || '').trim() === '1';
 
+  const rawDemo =
+    process.env.BYBIT_USE_DEMO !== undefined
+      ? process.env.BYBIT_USE_DEMO
+      : cfg.BYBIT_USE_DEMO;
+  const demoExplicit =
+    rawDemo === true ||
+    String(rawDemo || '').trim().toLowerCase() === 'true' ||
+    String(rawDemo || '').trim() === '1';
+
+  if (demoExplicit) {
+    return 'https://api-demo.bybit.com';
+  }
+
   const useTestnet = mainnetDisabled || testnetExplicit;
 
   if (useTestnet) {
@@ -96,14 +109,22 @@ function resolveBybitBaseUrl(cfg = userConfig) {
   return fallbackMainnetUrl.replace(/\/+$/, '');
 }
 
+function detectNetworkName(baseUrl = '') {
+  const url = String(baseUrl || '');
+  if (/api-demo|demo\.bybit/i.test(url)) return 'demo';
+  if (/testnet/i.test(url)) return 'testnet';
+  return 'mainnet';
+}
+
 function resolveBybitNetwork(cfg = userConfig) {
   const baseUrl = resolveBybitBaseUrl(cfg);
-  const isTestnet = /testnet/i.test(baseUrl);
+  const network = detectNetworkName(baseUrl);
   return {
     baseUrl,
-    network: isTestnet ? 'testnet' : 'mainnet',
-    isMainnet: !isTestnet,
-    isTestnet
+    network,
+    isDemo: network === 'demo',
+    isMainnet: network === 'mainnet',
+    isTestnet: network === 'testnet'
   };
 }
 
@@ -112,6 +133,7 @@ const resolvedEnv = resolveBybitNetwork(userConfig);
 const CONFIG = {
   baseUrl: resolvedEnv.baseUrl,
   network: resolvedEnv.network,
+  isDemo: resolvedEnv.isDemo,
   isMainnet: resolvedEnv.isMainnet,
   apiKey: process.env.BYBIT_API_KEY || userConfig.BYBIT_API_KEY || '',
   apiSecret:
@@ -217,7 +239,7 @@ async function getAccountEquity(accountType = CONFIG.accountType, options = {}) 
       walletBalanceUsd: safeEquity,
       availableBalanceUsd: safeEquity,
       source: 'fallback',
-      network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
+      network: detectNetworkName(baseUrl)
     };
   };
 
@@ -281,7 +303,7 @@ async function getAccountEquity(accountType = CONFIG.accountType, options = {}) 
       walletBalanceUsd: Number(usdtCoin.walletBalance || totalEquity),
       availableBalanceUsd: Number(usdtCoin.availableToWithdraw || totalEquity),
       source: 'bybit',
-      network: /testnet/i.test(baseUrl) ? 'testnet' : 'mainnet'
+      network: detectNetworkName(baseUrl)
     };
 
     if (ttlMs > 0 && Number.isFinite(result.totalEquityUsd) && result.totalEquityUsd > 0) {
