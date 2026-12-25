@@ -4,7 +4,9 @@ const ratingCache = new Map();
 const unavailableCache = new Map();
 const inFlightBySymbol = new Map();
 let lastRequestAt = 0;
-let queueTail = Promise.resolve();
+let activeRequests = 0;
+const pendingRequestQueue = [];
+let dispatchTimer = null;
 let blockedUntil = 0;
 
 const UNAVAILABLE_CACHE_MS = Math.max(
@@ -13,7 +15,11 @@ const UNAVAILABLE_CACHE_MS = Math.max(
 );
 const BATCH_CHUNK_SIZE = Math.max(
   1,
-  Math.min(50, Number(config.TRADINGVIEW_BATCH_CHUNK_SIZE || 25))
+  Math.min(25, Number(config.TRADINGVIEW_BATCH_CHUNK_SIZE || 10))
+);
+const MAX_CONCURRENCY = Math.max(
+  1,
+  Math.min(6, Number(config.TRADINGVIEW_MAX_CONCURRENCY || 3))
 );
 
 function labelForScore(score) {
@@ -40,6 +46,36 @@ function mapIntervalSuffix(interval) {
   if (raw === '15M' || raw === '15') return '|15';
   if (raw === '5M' || raw === '5') return '|5';
   return '';
+}
+
+function buildPrimaryTickerCandidates(cleanSymbol) {
+  if (cleanSymbol.includes(':')) {
+    return [cleanSymbol];
+  }
+
+  const baseSymbol = cleanSymbol.endsWith('.P')
+    ? cleanSymbol.slice(0, -2)
+    : cleanSymbol;
+
+  const candidates = [
+    `BYBIT:${baseSymbol}.P`,
+    `BYBIT:${baseSymbol}`,
+    `BINANCE:${baseSymbol}.P`,
+    `BINANCE:${baseSymbol}`,
+    `OKX:${baseSymbol}.P`,
+    `OKX:${baseSymbol}`
+  ];
+
+  const multiplierMatch = baseSymbol.match(/^(1000000|10000|1000)(.+)$/);
+  if (multiplierMatch) {
+    const unscaled = multiplierMatch[2];
+    candidates.push(
+      `BYBIT:${unscaled}.P`,
+      `BINANCE:${unscaled}.P`
+    );
+  }
+
+  return [...new Set(candidates)];
 }
 
 function buildTickerCandidates(cleanSymbol) {
@@ -103,30 +139,62 @@ function unavailableResult(label = 'N/A') {
   };
 }
 
-function enqueueThrottledRequest(taskFn) {
+function drainRequestQueue() {
+  if (dispatchTimer) {
+    clearTimeout(dispatchTimer);
+    dispatchTimer = null;
+  }
+
   const minIntervalMs = Math.max(
-    100,
+    80,
     Number(config.TRADINGVIEW_MIN_REQUEST_INTERVAL_MS || 150)
   );
 
-  const run = async () => {
+  while (activeRequests < MAX_CONCURRENCY && pendingRequestQueue.length > 0) {
     const now = Date.now();
+
     if (now < blockedUntil) {
-      throw new Error('HTTP 403/429 backoff active');
+      while (pendingRequestQueue.length > 0) {
+        const entry = pendingRequestQueue.shift();
+        entry.reject(new Error('HTTP 403/429 backoff active'));
+      }
+      return;
     }
 
     const waitMs = Math.max(0, lastRequestAt + minIntervalMs - now);
     if (waitMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
+      dispatchTimer = setTimeout(() => {
+        dispatchTimer = null;
+        drainRequestQueue();
+      }, waitMs);
+      dispatchTimer.unref?.();
+      return;
     }
 
+    const entry = pendingRequestQueue.shift();
+    activeRequests += 1;
     lastRequestAt = Date.now();
-    return taskFn();
-  };
 
-  const next = queueTail.then(run, run);
-  queueTail = next.catch(() => {});
-  return next;
+    Promise.resolve()
+      .then(() => entry.taskFn())
+      .then(entry.resolve, entry.reject)
+      .finally(() => {
+        activeRequests -= 1;
+        drainRequestQueue();
+      });
+  }
+}
+
+function enqueueThrottledRequest(taskFn) {
+  return new Promise((resolve, reject) => {
+    if (Date.now() < blockedUntil) {
+      reject(new Error('HTTP 403/429 backoff active'));
+      return;
+    }
+
+    pendingRequestQueue.push({ taskFn, resolve, reject });
+    drainRequestQueue();
+  });
 }
 
 async function postScannerTickers(tickers, intervalSuffix) {
@@ -162,13 +230,23 @@ async function postScannerTickers(tickers, intervalSuffix) {
             tickers,
             query: { types: [] }
           },
-          columns: [recommendField]
+          columns: [recommendField],
+          range: [0, Math.max(tickers.length * 2, 100)]
         }),
         signal: controller.signal
       });
 
       if (response.status === 403 || response.status === 429) {
-        blockedUntil = Date.now() + backoffMs;
+        const retryAfterSec = Number(response.headers?.get?.('retry-after'));
+        const retryAfterMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(backoffMs, Math.round(retryAfterSec * 1000))
+            : null;
+        const effectiveBackoffMs =
+          response.status === 429
+            ? retryAfterMs || Math.min(backoffMs, 60 * 1000)
+            : backoffMs;
+        blockedUntil = Date.now() + effectiveBackoffMs;
         throw new Error(`HTTP ${response.status}`);
       }
 
@@ -278,6 +356,7 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
   }
 
   const ignoreUnavailableCache = options?.ignoreUnavailableCache === true;
+  const skipRetry = options?.skipRetry === true;
   const now = Date.now();
   const cacheMs = Math.max(
     0,
@@ -332,10 +411,12 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
   );
 
   // Register in-flight promises up front so concurrent callers deduplicate cleanly
-  const candidatesBySymbol = new Map();
+  const primaryCandidatesBySymbol = new Map();
+  const fullCandidatesBySymbol = new Map();
   const resolvers = new Map();
   for (const sym of toFetch) {
-    candidatesBySymbol.set(sym, buildTickerCandidates(sym));
+    primaryCandidatesBySymbol.set(sym, buildPrimaryTickerCandidates(sym));
+    fullCandidatesBySymbol.set(sym, buildTickerCandidates(sym));
     const promise = new Promise((resolve) => {
       resolvers.set(sym, resolve);
     });
@@ -356,66 +437,30 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
     }
   };
 
-  try {
-    // Pass 1: fetch all symbols in polite batched chunks; finish hits immediately
-    // so ratingCache fills progressively and never loses partial progress.
-    const missedSymbols = [];
-
-    for (let i = 0; i < toFetch.length; i += BATCH_CHUNK_SIZE) {
-      if (Date.now() < blockedUntil) {
-        break;
-      }
-
-      const chunkSymbols = toFetch.slice(i, i + BATCH_CHUNK_SIZE);
-      const allTickers = new Set();
-
-      for (const sym of chunkSymbols) {
-        for (const ticker of candidatesBySymbol.get(sym) || []) {
-          allTickers.add(ticker);
-        }
-      }
-
-      try {
-        const rows = await postScannerTickers([...allTickers], intervalSuffix);
-        const fetchedAt = Date.now();
-
-        for (const sym of chunkSymbols) {
-          const score = extractScoreFromRows(rows, candidatesBySymbol.get(sym));
-          if (score !== null) {
-            const rating = formatRating(score);
-            ratingCache.set(sym, { timestamp: fetchedAt, rating });
-            unavailableCache.delete(sym);
-            finishSymbol(sym, rating);
-          } else {
-            missedSymbols.push(sym);
-          }
-        }
-      } catch (error) {
-        console.error(
-          `[tradingviewRating] Batch scanner request failed:`,
-          error.message
-        );
-
-        for (const sym of chunkSymbols) {
-          finishSymbol(sym, unavailableResult());
-        }
-      }
+  const makeChunks = (list, size) => {
+    const out = [];
+    for (let i = 0; i < list.length; i += size) {
+      out.push(list.slice(i, i + size));
     }
+    return out;
+  };
 
-    // Pass 2: single batched retry for missed symbols (instead of N x 2 serial calls)
-    if (missedSymbols.length > 0 && Date.now() >= blockedUntil) {
-      await new Promise((resolve) => setTimeout(resolve, 150));
+  try {
+    // Pass 1: fetch all symbols concurrently (bounded) using compact primary
+    // exchange candidates + explicit range so TradingView never truncates rows.
+    const missedSymbols = [];
+    const transientFailedSymbols = [];
+    const pass1Chunks = makeChunks(toFetch, BATCH_CHUNK_SIZE);
 
-      for (let i = 0; i < missedSymbols.length; i += BATCH_CHUNK_SIZE) {
+    await Promise.all(
+      pass1Chunks.map(async (chunkSymbols) => {
         if (Date.now() < blockedUntil) {
-          break;
+          return;
         }
 
-        const chunkSymbols = missedSymbols.slice(i, i + BATCH_CHUNK_SIZE);
         const allTickers = new Set();
-
         for (const sym of chunkSymbols) {
-          for (const ticker of candidatesBySymbol.get(sym) || []) {
+          for (const ticker of primaryCandidatesBySymbol.get(sym) || []) {
             allTickers.add(ticker);
           }
         }
@@ -425,28 +470,97 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
           const fetchedAt = Date.now();
 
           for (const sym of chunkSymbols) {
-            const score = extractScoreFromRows(rows, candidatesBySymbol.get(sym));
+            const score = extractScoreFromRows(
+              rows,
+              primaryCandidatesBySymbol.get(sym)
+            );
             if (score !== null) {
               const rating = formatRating(score);
               ratingCache.set(sym, { timestamp: fetchedAt, rating });
               unavailableCache.delete(sym);
               finishSymbol(sym, rating);
             } else {
-              unavailableCache.set(sym, fetchedAt);
-              finishSymbol(sym, unavailableResult());
+              missedSymbols.push(sym);
             }
           }
         } catch (error) {
           console.error(
-            `[tradingviewRating] Batch retry request failed:`,
+            `[tradingviewRating] Batch scanner request failed:`,
             error.message
           );
 
-          for (const sym of chunkSymbols) {
-            finishSymbol(sym, unavailableResult());
+          if (Date.now() >= blockedUntil) {
+            // Transient timeout/network/5xx: retry in Pass 2 instead of dropping chunk
+            transientFailedSymbols.push(...chunkSymbols);
+          } else {
+            for (const sym of chunkSymbols) {
+              finishSymbol(sym, unavailableResult());
+            }
           }
         }
-      }
+      })
+    );
+
+    // Pass 2: retry missed symbols with full exchange candidates (and retry
+    // any transient chunk failures). Never negative-cache transient errors.
+    const retrySymbols = [
+      ...new Set([...missedSymbols, ...transientFailedSymbols])
+    ];
+    const retryMissedSet = new Set(missedSymbols);
+
+    if (!skipRetry && retrySymbols.length > 0 && Date.now() >= blockedUntil) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const retryChunkSize = Math.max(1, Math.min(8, BATCH_CHUNK_SIZE));
+      const pass2Chunks = makeChunks(retrySymbols, retryChunkSize);
+
+      await Promise.all(
+        pass2Chunks.map(async (chunkSymbols) => {
+          if (Date.now() < blockedUntil) {
+            return;
+          }
+
+          const allTickers = new Set();
+          for (const sym of chunkSymbols) {
+            for (const ticker of fullCandidatesBySymbol.get(sym) || []) {
+              allTickers.add(ticker);
+            }
+          }
+
+          try {
+            const rows = await postScannerTickers([...allTickers], intervalSuffix);
+            const fetchedAt = Date.now();
+
+            for (const sym of chunkSymbols) {
+              const score = extractScoreFromRows(
+                rows,
+                fullCandidatesBySymbol.get(sym)
+              );
+              if (score !== null) {
+                const rating = formatRating(score);
+                ratingCache.set(sym, { timestamp: fetchedAt, rating });
+                unavailableCache.delete(sym);
+                finishSymbol(sym, rating);
+              } else {
+                // TradingView responded OK with no score: safe to negative-cache briefly
+                unavailableCache.set(sym, fetchedAt);
+                finishSymbol(sym, unavailableResult());
+              }
+            }
+          } catch (error) {
+            console.error(
+              `[tradingviewRating] Batch retry request failed:`,
+              error.message
+            );
+
+            for (const sym of chunkSymbols) {
+              if (!retryMissedSet.has(sym)) {
+                unavailableCache.delete(sym);
+              }
+              finishSymbol(sym, unavailableResult());
+            }
+          }
+        })
+      );
     }
   } finally {
     // Guarantee no in-flight promise is ever left dangling (e.g. after 403/429 backoff)
@@ -518,3 +632,4 @@ module.exports = {
   getCachedTradingViewRatings,
   labelForScore
 };
+// === END OF FILE ===
