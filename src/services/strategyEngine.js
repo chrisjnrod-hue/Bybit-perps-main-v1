@@ -106,13 +106,35 @@ if (MTF_TIMEFRAMES.length === 0) {
 }
 
 const normalizedTrailTf = normalizeTfToken(
-  config.TRAILING_STOP_TIMEFRAME || config.TRAILING_STOP_TF || 'D'
+  config.TRAILING_STOP_TIMEFRAME || 'D'
 );
 const TRAILING_STOP_TF = BYBIT_TF_MS[normalizedTrailTf]
   ? normalizedTrailTf
   : 'D';
 
-const TIMEFRAMES = [...new Set([...MTF_TIMEFRAMES, TRAILING_STOP_TF, 'D'])];
+const normalizedAdxGateTf = normalizeTfToken(
+  config.ADX_TREND_GATE_TF || '240'
+);
+const ADX_TREND_GATE_TF = BYBIT_TF_MS[normalizedAdxGateTf]
+  ? normalizedAdxGateTf
+  : '240';
+
+const normalizedAdxTriggerTf = normalizeTfToken(
+  config.ADX_TRIGGER_TF || '15'
+);
+const ADX_TRIGGER_TF = BYBIT_TF_MS[normalizedAdxTriggerTf]
+  ? normalizedAdxTriggerTf
+  : '15';
+
+const TIMEFRAMES = [
+  ...new Set([
+    ...MTF_TIMEFRAMES,
+    TRAILING_STOP_TF,
+    ADX_TREND_GATE_TF,
+    ADX_TRIGGER_TF,
+    'D'
+  ])
+];
 const MTF_SCAN_BASE_MS = Math.min(
   ...MTF_TIMEFRAMES.map((tf) => BYBIT_TF_MS[tf] || BYBIT_TF_MS['5'])
 );
@@ -1122,6 +1144,8 @@ function alertData(signal, marketData) {
     tvScorePercent: signal.tvScorePercent,
     tvScoreLabel: signal.tvScoreLabel,
     tvScoreAvailable: signal.tvScoreAvailable,
+    adx: signal.adx || null,
+    openInterest: signal.openInterest || null,
     mtfStatus: signal.mtfStatus,
     mtfValues: signal.mtfValues,
     latestFlippedBullishTimeframe:
