@@ -553,7 +553,9 @@ async function placeBybitMarketEntry(symbol, plan) {
   // Parallelize 50-level depth/equity sizing, instrument metadata, and uncached leverage setup
   const [sizing, meta] = await Promise.all([
     evaluateAndSizeTrade(symbol, bybitSide, {
-      currentOpenTrades: openCount
+      currentOpenTrades: openCount,
+      leverage: targetLeverage,
+      maxOpenTrades
     }),
     getInstrumentMeta(symbol),
     ensureLeverage(symbol, targetLeverage)
