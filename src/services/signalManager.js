@@ -8,8 +8,26 @@ const { getTradingViewRating } = require('./tradingviewRating');
 const {
   checkLiquidity,
   getAccountEquity,
+  isLiquidityCheckEnabled: guardIsLiquidityCheckEnabled,
   CONFIG: liquidityConfig
 } = require('./liquidityGuard');
+
+function isLiquidityCheckEnabled() {
+  if (typeof guardIsLiquidityCheckEnabled === 'function') {
+    return guardIsLiquidityCheckEnabled();
+  }
+  const raw =
+    process.env.LIQUIDITY_CHECK_ENABLED !== undefined
+      ? process.env.LIQUIDITY_CHECK_ENABLED
+      : config.LIQUIDITY_CHECK_ENABLED;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return true;
+  }
+  if (typeof raw === 'boolean') {
+    return raw;
+  }
+  return !['false', '0', 'no', 'off'].includes(String(raw).trim().toLowerCase());
+}
 
 const DEBUG_SYMBOLS = new Set([
   'TRUSTUSDT',
@@ -467,6 +485,15 @@ async function evaluateLiquiditySafe(
     console.warn(
       `[signalManager] Equity lookup failed for ${symbol}, using fallback $${totalEquityUsd}: ${error.message}`
     );
+  }
+
+  if (!isLiquidityCheckEnabled()) {
+    return {
+      valid: true,
+      reason: 'liquidity_check_disabled',
+      equitySource,
+      equityUsd: totalEquityUsd
+    };
   }
 
   try {
