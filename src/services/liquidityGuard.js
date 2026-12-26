@@ -166,6 +166,11 @@ const CONFIG = {
   maxNumberOfOpenTrades: Number(
     userConfig.maxNumberOfOpenTrades ?? userConfig.MAX_OPEN_TRADES ?? 3
   ),
+  defaultLeverage: Math.max(
+    1,
+    Number(process.env.DEFAULT_LEVERAGE ?? userConfig.DEFAULT_LEVERAGE ?? 1)
+  ),
+  autoBalanceFeeBuffer: 0.95, // Reserve 5% margin headroom for fees & rounding across all slots
   minNotional: Number(userConfig.minNotional ?? 5.0), // Bybit linear minimum ($5 USDT)
 
   // Liquidity & Microstructure Thresholds
@@ -197,6 +202,99 @@ function isLiquidityCheckEnabled() {
 
   const normalized = String(raw).trim().toLowerCase();
   return !['false', '0', 'no', 'off'].includes(normalized);
+}
+
+function isAutoBalanceEnabled() {
+  const raw =
+    process.env.AUTO_BALANCE_POSITION_SIZE !== undefined
+      ? process.env.AUTO_BALANCE_POSITION_SIZE
+      : userConfig.AUTO_BALANCE_POSITION_SIZE;
+
+  if (typeof raw === 'boolean') {
+    return raw;
+  }
+
+  return ['1', 'true', 'yes', 'on'].includes(
+    String(raw ?? '').trim().toLowerCase()
+  );
+}
+
+function calculateTargetPositionNotional(totalEquityUsd, options = {}) {
+  const equity = Number(totalEquityUsd);
+  if (!Number.isFinite(equity) || equity <= 0) {
+    return {
+      sizingMode: isAutoBalanceEnabled() ? 'auto_balance' : 'risk_fraction',
+      rawPositionNotional: 0,
+      riskAmountUsd: 0,
+      effectiveRiskFraction: 0,
+      slotMarginUsd: 0,
+      leverageUsed: 1,
+      maxOpenTradesUsed: 1
+    };
+  }
+
+  const maxOpenTradesRaw = Number(
+    options.maxOpenTrades ??
+      process.env.MAX_OPEN_TRADES ??
+      CONFIG.maxNumberOfOpenTrades ??
+      3
+  );
+  const maxOpenTradesUsed =
+    Number.isFinite(maxOpenTradesRaw) && maxOpenTradesRaw >= 1
+      ? Math.trunc(maxOpenTradesRaw)
+      : 1;
+
+  const leverageRaw = Number(
+    options.leverage ??
+      process.env.DEFAULT_LEVERAGE ??
+      CONFIG.defaultLeverage ??
+      1
+  );
+  const leverageUsed =
+    Number.isFinite(leverageRaw) && leverageRaw >= 1 ? leverageRaw : 1;
+
+  const slRaw = Number(
+    options.stopLossPercentage ?? CONFIG.stopLossPercentage ?? 0.015
+  );
+  const slPct = Number.isFinite(slRaw) && slRaw > 0 ? slRaw : 0.015;
+
+  if (isAutoBalanceEnabled()) {
+    const slotMarginUsd =
+      (equity / maxOpenTradesUsed) * CONFIG.autoBalanceFeeBuffer;
+    const rawPositionNotional = slotMarginUsd * leverageUsed;
+    const riskAmountUsd = rawPositionNotional * slPct;
+    const effectiveRiskFraction = riskAmountUsd / equity;
+
+    return {
+      sizingMode: 'auto_balance',
+      rawPositionNotional,
+      riskAmountUsd,
+      effectiveRiskFraction,
+      slotMarginUsd,
+      leverageUsed,
+      maxOpenTradesUsed
+    };
+  }
+
+  const riskFractionRaw = Number(
+    options.riskPercentage ?? CONFIG.riskPercentage ?? 0.01
+  );
+  const riskFraction =
+    Number.isFinite(riskFractionRaw) && riskFractionRaw > 0
+      ? riskFractionRaw
+      : 0.01;
+  const riskAmountUsd = equity * riskFraction;
+  const rawPositionNotional = riskAmountUsd / slPct;
+
+  return {
+    sizingMode: 'risk_fraction',
+    rawPositionNotional,
+    riskAmountUsd,
+    effectiveRiskFraction: riskFraction,
+    slotMarginUsd: rawPositionNotional / leverageUsed,
+    leverageUsed,
+    maxOpenTradesUsed
+  };
 }
 
 // Runtime state tracker & short-TTL equity cache
@@ -643,8 +741,13 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
       };
     }
 
-    const riskAmountUsd = totalEquityUsd * CONFIG.riskPercentage;
-    const rawPositionNotional = riskAmountUsd / CONFIG.stopLossPercentage;
+    const sizingCalc = calculateTargetPositionNotional(totalEquityUsd, {
+      leverage: options.leverage,
+      maxOpenTrades: options.maxOpenTrades,
+      stopLossPercentage: options.stopLossPercentage,
+      riskPercentage: options.riskPercentage
+    });
+    const rawPositionNotional = sizingCalc.rawPositionNotional;
 
     // Guard A: Spread Check (skipped when LIQUIDITY_CHECK_ENABLED=false)
     if (
@@ -729,6 +832,12 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
       network,
       accountEquityUsd: Number(totalEquityUsd.toFixed(2)),
       notionalSizeUsd: Number(finalPositionNotional.toFixed(2)),
+      sizingMode: sizingCalc.sizingMode,
+      effectiveRiskFraction: Number(sizingCalc.effectiveRiskFraction.toFixed(6)),
+      slotMarginUsd: Number(
+        (finalPositionNotional / sizingCalc.leverageUsed).toFixed(2)
+      ),
+      leverageUsed: sizingCalc.leverageUsed,
       referencePrice,
       estimatedVwapPrice: Number(slippageEstimate.vwapPrice || referencePrice),
       expectedSlippagePct: Number(slippageEstimate.slippagePct.toFixed(4)),
@@ -767,5 +876,7 @@ module.exports = {
   evaluateAndSizeTrade,
   setCurrentOpenTrades,
   getCurrentOpenTrades,
-  isLiquidityCheckEnabled
+  isLiquidityCheckEnabled,
+  isAutoBalanceEnabled,
+  calculateTargetPositionNotional
 };
