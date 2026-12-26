@@ -1471,6 +1471,8 @@ async function flushTradeCandidateQueue() {
                   ? 'valid'
                   : 'invalid',
                 reason: signal.reason,
+                adx: signal.adx || null,
+                openInterest: signal.openInterest || null,
                 plan: displayPlan
               }),
               key
@@ -3686,4 +3688,4 @@ module.exports = {
   runDailyOpenBoundaryScan,
   runMtf5mAlignmentScan,
   runCloseLeastProfitableBeforeBoundary
-};
+}
