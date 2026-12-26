@@ -5,12 +5,142 @@ const { sma } = require('./ma');
 const { macdSeries, macdHistogram } = require('./macd');
 const { calculateCustomRating } = require('./customRatingEngine');
 const { getTradingViewRating } = require('./tradingviewRating');
+const { evaluateAdx } = require('./adx');
+const { fetchOpenInterestHistory } = require('./bybitRest');
 const {
   checkLiquidity,
   getAccountEquity,
   isLiquidityCheckEnabled: guardIsLiquidityCheckEnabled,
   CONFIG: liquidityConfig
 } = require('./liquidityGuard');
+
+const OI_CACHE_TTL_MS = 60 * 1000;
+const oiCacheBySymbol = new Map();
+
+function normalizeTfToken(rawTf, fallback = '240') {
+  const raw = String(rawTf ?? '').trim().toUpperCase();
+  if (!raw) return fallback;
+  if (raw === 'D' || raw === '1D' || raw === '24H') return 'D';
+  if (raw === '5M') return '5';
+  if (raw === '15M') return '15';
+  if (raw === '1H' || raw === '60M') return '60';
+  if (raw === '4H' || raw === '240M') return '240';
+  return raw;
+}
+
+function getAdxGateTf() {
+  return normalizeTfToken(
+    config.ADX_TREND_GATE_TF ?? process.env.ADX_TREND_GATE_TF,
+    '240'
+  );
+}
+
+function getAdxTriggerTf() {
+  return normalizeTfToken(
+    config.ADX_TRIGGER_TF ?? process.env.ADX_TRIGGER_TF,
+    '15'
+  );
+}
+
+async function evaluateOpenInterestSafe(symbol, candles1h = [], currentPrice = 0) {
+  const now = Date.now();
+  const cached = oiCacheBySymbol.get(symbol);
+  if (cached && now - cached.timestamp < OI_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  try {
+    const history =
+      typeof fetchOpenInterestHistory === 'function'
+        ? await fetchOpenInterestHistory(symbol, '1h', 5)
+        : [];
+
+    if (!Array.isArray(history) || history.length < 2) {
+      return {
+        available: false,
+        interval: '1h',
+        oiChangePct: null,
+        priceChangePct: null,
+        bullish: false,
+        status: 'unavailable'
+      };
+    }
+
+    const latestOi = Number(history[history.length - 1]?.openInterest || 0);
+    const prevOi = Number(history[history.length - 2]?.openInterest || 0);
+    if (!(prevOi > 0) || !Number.isFinite(latestOi)) {
+      return {
+        available: false,
+        interval: '1h',
+        oiChangePct: null,
+        priceChangePct: null,
+        bullish: false,
+        status: 'invalid_oi'
+      };
+    }
+
+    const sorted1h = sortCandlesAsc(candles1h);
+    const nowHourMs = now;
+    const closed1h = sorted1h.filter(
+      (c) => getCandleTimestamp(c) + 60 * 60 * 1000 <= nowHourMs
+    );
+    const prev1hCandle =
+      closed1h.length > 0
+        ? closed1h[closed1h.length - 1]
+        : sorted1h.length >= 2
+          ? sorted1h[sorted1h.length - 2]
+          : null;
+    const prevClose = Number(prev1hCandle?.close || 0);
+    const latestPrice =
+      Number(currentPrice || 0) > 0
+        ? Number(currentPrice)
+        : Number(sorted1h[sorted1h.length - 1]?.close || 0);
+
+    const oiChangePct = ((latestOi - prevOi) / prevOi) * 100;
+    const priceChangePct =
+      prevClose > 0 && latestPrice > 0
+        ? ((latestPrice - prevClose) / prevClose) * 100
+        : null;
+
+    const oiIncreasing = oiChangePct > 0;
+    const priceIncreasing = priceChangePct !== null && priceChangePct > 0;
+
+    let status = 'mixed';
+    if (priceIncreasing && oiIncreasing) status = 'new_longs';
+    else if (priceIncreasing && !oiIncreasing) status = 'short_cover';
+    else if (!priceIncreasing && oiIncreasing) status = 'new_shorts';
+    else if (priceChangePct !== null) status = 'long_exit';
+
+    const data = {
+      available: true,
+      interval: '1h',
+      latestOi,
+      prevOi,
+      oiChangePct: Number(oiChangePct.toFixed(2)),
+      priceChangePct:
+        priceChangePct !== null ? Number(priceChangePct.toFixed(2)) : null,
+      oiIncreasing,
+      priceIncreasing,
+      bullish: priceIncreasing && oiIncreasing,
+      status
+    };
+
+    oiCacheBySymbol.set(symbol, { timestamp: now, data });
+    return data;
+  } catch (error) {
+    console.warn(
+      `[signalManager] Open interest check failed for ${symbol}: ${error.message}`
+    );
+    return {
+      available: false,
+      interval: '1h',
+      oiChangePct: null,
+      priceChangePct: null,
+      bullish: false,
+      status: 'error'
+    };
+  }
+}
 
 function isLiquidityCheckEnabled() {
   if (typeof guardIsLiquidityCheckEnabled === 'function') {
@@ -773,10 +903,30 @@ async function evaluateSignal(
     emittedFlipKeys: [...(mtf.emittedFlipKeys || [])]
   });
 
-  const [liquidity, tvRating, previousState] = await Promise.all([
+  const adxGateTf = getAdxGateTf();
+  const adxTriggerTf = getAdxTriggerTf();
+  const adxGate = evaluateAdx(candlesByTf[adxGateTf] || [], adxGateTf, {
+    period: 14,
+    minAdx: 18
+  });
+  const adxTrigger = evaluateAdx(
+    candlesByTf[adxTriggerTf] || [],
+    adxTriggerTf,
+    { period: 14, minAdx: 18 }
+  );
+  const adx = {
+    trendGate: adxGate,
+    trigger: adxTrigger,
+    passed: adxGate.passGate === true && adxTrigger.passTrigger === true
+  };
+
+  const [liquidity, tvRating, previousState, openInterest] = await Promise.all([
     evaluateLiquiditySafe(symbol, currentPrice, ticker),
     getTvRatingSafe(symbol, dailyCandleTime),
-    getMtfState(symbol, 'D')
+    getMtfState(symbol, 'D'),
+    mtf.aligned
+      ? evaluateOpenInterestSafe(symbol, candlesByTf['60'] || [], currentPrice)
+      : Promise.resolve(null)
   ]);
 
   const customRating = calculateCustomRating({
@@ -894,6 +1044,8 @@ async function evaluateSignal(
     status: decision === 'accept' ? 'new' : 'monitor',
     price: currentPrice,
     liquidity,
+    adx,
+    openInterest,
 
     mtfTransition:
       previousState?.state && previousState.state !== mtf.status
