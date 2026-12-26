@@ -341,6 +341,59 @@ async function fetchFundingRate(symbol) {
   return list[0] || null;
 }
 
+async function fetchOpenInterestHistory(
+  symbol,
+  intervalTime = '1h',
+  limit = 5
+) {
+  const cleanSymbol = String(symbol || '').toUpperCase().trim();
+  const cleanInterval = String(intervalTime || '1h').trim();
+  const enforcedLimit = Math.min(200, Math.max(2, Number(limit) || 5));
+
+  try {
+    const res = await safeBybitRequest(
+      (httpClient) =>
+        httpClient.get('/v5/market/open-interest', {
+          params: {
+            category: 'linear',
+            symbol: cleanSymbol,
+            intervalTime: cleanInterval,
+            limit: String(enforcedLimit)
+          }
+        }),
+      `fetchOpenInterest:${cleanSymbol}:${cleanInterval}`,
+      { swallowHttpErrors: true }
+    );
+
+    if (!res) return [];
+
+    const rows = Array.isArray(res?.data?.result?.list)
+      ? res.data.result.list
+      : [];
+
+    return rows
+      .map((row) => ({
+        timestamp: Number(row?.timestamp || 0),
+        openInterest: Number(row?.openInterest || 0)
+      }))
+      .filter(
+        (item) =>
+          Number.isFinite(item.timestamp) &&
+          item.timestamp > 0 &&
+          Number.isFinite(item.openInterest) &&
+          item.openInterest >= 0
+      )
+      .sort((a, b) => a.timestamp - b.timestamp);
+  } catch (err) {
+    console.warn('[bybitRest] open interest fetch failed:', {
+      symbol: cleanSymbol,
+      intervalTime: cleanInterval,
+      message: err?.message
+    });
+    return [];
+  }
+}
+
 function getSeedSymbols(symbols) {
   if (!Array.isArray(symbols)) return [];
 
@@ -348,7 +401,10 @@ function getSeedSymbols(symbols) {
     if (!item || !item.symbol) return false;
 
     const symbol = String(item.symbol).trim().toUpperCase();
-    return /[A-Z0-9]+USDT(\.P)?$/.test(symbol) && !/USDT[QHUZ0-9]/.test(symbol.slice(-6));
+    return (
+      /[A-Z0-9]+USDT(\.P)?$/.test(symbol) &&
+      !/USDT[QHUZ0-9]/.test(symbol.slice(-6))
+    );
   });
 }
 
@@ -358,6 +414,7 @@ module.exports = {
   fetchTicker,
   fetchOrderBook,
   fetchFundingRate,
+  fetchOpenInterestHistory,
   getSeedSymbols,
   normalizeUsdtSymbol
 };
