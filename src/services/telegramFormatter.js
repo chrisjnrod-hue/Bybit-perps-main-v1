@@ -15,10 +15,10 @@ function formatMtfValues(mtfValues = {}) {
     .map(([tf, status]) => {
       const mark =
         status === 'bullish'
-          ? '✓'
+          ? 'âœ“'
           : status === 'neutral'
-            ? '–'
-            : '✗';
+            ? 'â€“'
+            : 'âœ—';
 
       return `${formatTimeframe(tf)}: ${mark}`;
     })
@@ -87,16 +87,16 @@ function formatAdxSnapshot(snapshot, passKey = 'passGate') {
   const prevAdx = Number.isFinite(Number(snapshot.prevAdx))
     ? Number(snapshot.prevAdx).toFixed(1)
     : null;
-  const arrow = snapshot.rising ? '↑' : '↓';
+  const arrow = snapshot.rising ? 'â†‘' : 'â†“';
   const plusDi = Number.isFinite(Number(snapshot.plusDi))
     ? Number(snapshot.plusDi).toFixed(1)
     : 'N/A';
   const minusDi = Number.isFinite(Number(snapshot.minusDi))
     ? Number(snapshot.minusDi).toFixed(1)
     : 'N/A';
-  const diCmp = snapshot.bullishDi ? '>' : '≤';
-  const mark = snapshot[passKey] ? '✓' : '✗';
-  const trendPart = prevAdx !== null ? `${prevAdx}→${adx}${arrow}` : `${adx}${arrow}`;
+  const diCmp = snapshot.bullishDi ? '>' : 'â‰¤';
+  const mark = snapshot[passKey] ? 'âœ“' : 'âœ—';
+  const trendPart = prevAdx !== null ? `${prevAdx}â†’${adx}${arrow}` : `${adx}${arrow}`;
 
   return `${tfLabel} ${trendPart} | +DI ${plusDi} ${diCmp} -DI ${minusDi} [${mark}]`;
 }
@@ -114,12 +114,12 @@ function formatOpenInterestLine(oi) {
     : 'N/A';
 
   const statusLabels = {
-    new_longs: 'New Longs ✓',
+    new_longs: 'New Longs âœ“',
     short_cover: 'Short Cover',
     new_shorts: 'New Shorts',
     long_exit: 'Long Exit'
   };
-  const label = statusLabels[oi.status] || (oi.bullish ? 'New Longs ✓' : 'Mixed');
+  const label = statusLabels[oi.status] || (oi.bullish ? 'New Longs âœ“' : 'Mixed');
 
   return `1h ${oiPct} | Price ${pricePct} (${label})`;
 }
@@ -240,10 +240,21 @@ function formatRecommendationTelegram(item) {
     `Action: ${item.action}`,
     `TradingView technical rating: ${tvRating}`,
     `Custom score: ${item.customScore} (${item.customScoreLabel || 'unrated'})`,
-    `MTF Status: ${item.mtfStatus} [${tfString}]`,
-    `Liquidity: ${item.liquidity}`,
-    `Reason: ${item.reason}`
+    `MTF Status: ${item.mtfStatus} [${tfString}]`
   ];
+
+  const adxData = item.adx || item.plan?.adx || null;
+  if (adxData) {
+    lines.push(`ADX Trend Gate: ${formatAdxSnapshot(adxData.trendGate, 'passGate')}`);
+    lines.push(`ADX Trigger: ${formatAdxSnapshot(adxData.trigger, 'passTrigger')}`);
+  }
+
+  const oiData = item.openInterest || item.plan?.openInterest || null;
+  if (oiData) {
+    lines.push(`OI: ${formatOpenInterestLine(oiData)}`);
+  }
+
+  lines.push(`Liquidity: ${item.liquidity}`, `Reason: ${item.reason}`);
 
   const plan = item.plan;
   if (plan && typeof plan === 'object') {
