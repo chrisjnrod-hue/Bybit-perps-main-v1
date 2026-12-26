@@ -931,6 +931,110 @@ async function closeBybitPosition(symbol, side, reason) {
   return { orderId: res.result?.orderId || null, qty };
 }
 
+async function resolveClosedTradePnl(
+  symbol,
+  trade,
+  side,
+  fallbackExitPrice = null,
+  fallbackQty = null,
+  liveOrdersEnabled = false
+) {
+  const entryFallback = Number(trade?.entry_price || 0);
+  const exitFallback = Number(fallbackExitPrice || 0);
+  const qtyFallback = Number(fallbackQty || trade?.qty || 0);
+  const isShort = normalizeInternalSide(side) === "short";
+  const expectedCloseSide = isShort ? "Buy" : "Sell";
+
+  if (liveOrdersEnabled) {
+    const openedRaw = trade?.opened_at || trade?.created_at || null;
+    const openedAtMs = openedRaw ? new Date(openedRaw).getTime() : 0;
+
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const res = await bybitPrivateRequest("GET", "/v5/position/closed-pnl", {
+          category: "linear",
+          symbol,
+          limit: 5
+        });
+
+        if (res.retCode === 0) {
+          const rows = Array.isArray(res.result?.list) ? res.result.list : [];
+          const match = rows.find((row) => {
+            if (String(row?.symbol || "").toUpperCase() !== String(symbol).toUpperCase()) {
+              return false;
+            }
+            const sideOk = !row.side || row.side === expectedCloseSide;
+            const rowTime = Number(row.updatedTime || row.createdTime || 0);
+            const timeOk =
+              !Number.isFinite(openedAtMs) ||
+              openedAtMs <= 0 ||
+              rowTime <= 0 ||
+              rowTime >= openedAtMs - 60000;
+            return sideOk && timeOk;
+          });
+
+          if (match) {
+            const avgEntry = Number(match.avgEntryPrice || entryFallback || 0);
+            const avgExit = Number(match.avgExitPrice || exitFallback || 0);
+            const closedSize = Number(match.closedSize || match.qty || qtyFallback || 0);
+            const closedPnl = Number(match.closedPnl);
+            const notional = avgEntry > 0 && closedSize > 0 ? avgEntry * closedSize : 0;
+            const pnlPercent =
+              Number.isFinite(closedPnl) && notional > 0
+                ? (closedPnl / notional) * 100
+                : avgEntry > 0 && avgExit > 0
+                  ? isShort
+                    ? ((avgEntry - avgExit) / avgEntry) * 100
+                    : ((avgExit - avgEntry) / avgEntry) * 100
+                  : null;
+
+            return {
+              entryPrice: avgEntry > 0 ? avgEntry : entryFallback,
+              exitPrice: avgExit > 0 ? avgExit : exitFallback || null,
+              qty: closedSize > 0 ? closedSize : qtyFallback > 0 ? qtyFallback : null,
+              pnlUsd: Number.isFinite(closedPnl) ? closedPnl : null,
+              pnlPercent: Number.isFinite(pnlPercent) ? pnlPercent : null,
+              pnlEstimated: false
+            };
+          }
+        }
+      } catch (error) {
+        if (attempt === 2) {
+          console.warn(
+            `[openTradeTracker] Could not fetch closed PnL for ${symbol}: ${error.message}`
+          );
+        }
+      }
+
+      if (attempt < 2) {
+        await delay(500);
+      }
+    }
+  }
+
+  let pnlPercent = null;
+  let pnlUsd = null;
+  if (entryFallback > 0 && exitFallback > 0) {
+    pnlPercent = isShort
+      ? ((entryFallback - exitFallback) / entryFallback) * 100
+      : ((exitFallback - entryFallback) / entryFallback) * 100;
+    if (qtyFallback > 0) {
+      pnlUsd = isShort
+        ? (entryFallback - exitFallback) * qtyFallback
+        : (exitFallback - entryFallback) * qtyFallback;
+    }
+  }
+
+  return {
+    entryPrice: entryFallback,
+    exitPrice: exitFallback > 0 ? exitFallback : null,
+    qty: qtyFallback > 0 ? qtyFallback : null,
+    pnlUsd,
+    pnlPercent,
+    pnlEstimated: pnlUsd !== null || pnlPercent !== null
+  };
+}
+
 async function markTradeClosedSafe(symbol, reason) {
   lastReconcileAtBySymbol.delete(symbol);
   try {
@@ -984,6 +1088,14 @@ async function closeTradeBySymbol(
     ? 'exchange_position_closed'
     : reason;
 
+  const pnlInfo = await resolveClosedTradePnl(
+    symbol,
+    trade,
+    side,
+    fallbackExitPrice,
+    closeRes?.qty || null,
+    liveOrdersEnabled
+  );
   await markTradeClosedSafe(symbol, finalReason);
   await safeSendTradeAlert(
     formatTradeClosedAlert({
@@ -991,11 +1103,14 @@ async function closeTradeBySymbol(
       side,
       network: alertNetwork,
       reason: finalReason,
-      entryPrice: Number(trade.entry_price || 0),
-      exitPrice: Number(fallbackExitPrice || 0) || null,
+      entryPrice: pnlInfo.entryPrice,
+      exitPrice: pnlInfo.exitPrice,
       stopLoss: Number(trade.stop_loss || 0),
       takeProfit: Number(trade.take_profit || 0),
-      qty: closeRes?.qty || null,
+      qty: pnlInfo.qty,
+      pnlUsd: pnlInfo.pnlUsd,
+      pnlPercent: pnlInfo.pnlPercent,
+      pnlEstimated: pnlInfo.pnlEstimated,
       orderId: closeRes?.orderId || null
     }),
     `trade-closed:${symbol}:${trade.id || finalReason}:${closeRes?.orderId || 'rotation'}`,
@@ -1231,6 +1346,14 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
           console.log(
             `[openTradeTracker] ${symbol} no longer open on ${env.network}; marking DB trade closed.`
           );
+          const pnlInfo = await resolveClosedTradePnl(
+            symbol,
+            trade,
+            side,
+            effectivePrice,
+            null,
+            liveOrdersEnabled
+          );
           await markTradeClosedSafe(symbol, 'exchange_position_closed');
           await safeSendTradeAlert(
             formatTradeClosedAlert({
@@ -1238,10 +1361,14 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
               side,
               network: env.network,
               reason: 'exchange_position_closed',
-              entryPrice: Number(trade.entry_price || 0),
-              exitPrice: effectivePrice,
+              entryPrice: pnlInfo.entryPrice,
+              exitPrice: pnlInfo.exitPrice,
               stopLoss: Number(trade.stop_loss || 0),
-              takeProfit: Number(trade.take_profit || 0)
+              takeProfit: Number(trade.take_profit || 0),
+              qty: pnlInfo.qty,
+              pnlUsd: pnlInfo.pnlUsd,
+              pnlPercent: pnlInfo.pnlPercent,
+              pnlEstimated: pnlInfo.pnlEstimated
             }),
             `trade-closed:${symbol}:${trade.id || trade.entry_price || 'reconcile'}`,
             TRADE_ALERT_DEDUPE_TTL_MS
@@ -1346,6 +1473,14 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
     const finalReason = closeRes?.alreadyClosed
       ? 'exchange_position_closed'
       : result.reason;
+    const pnlInfo = await resolveClosedTradePnl(
+      symbol,
+      trade,
+      side,
+      effectivePrice,
+      closeRes?.qty || null,
+      liveOrdersEnabled
+    );
     await markTradeClosedSafe(symbol, finalReason);
     await safeSendTradeAlert(
       formatTradeClosedAlert({
@@ -1353,11 +1488,14 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
         side,
         network: alertNetwork,
         reason: finalReason,
-        entryPrice: Number(trade.entry_price || 0),
-        exitPrice: effectivePrice,
+        entryPrice: pnlInfo.entryPrice,
+        exitPrice: pnlInfo.exitPrice,
         stopLoss: Number(trade.stop_loss || 0),
         takeProfit: Number(trade.take_profit || 0),
-        qty: closeRes?.qty || null,
+        qty: pnlInfo.qty,
+        pnlUsd: pnlInfo.pnlUsd,
+        pnlPercent: pnlInfo.pnlPercent,
+        pnlEstimated: pnlInfo.pnlEstimated,
         orderId: closeRes?.orderId || null
       }),
       `trade-closed:${symbol}:${trade.id || finalReason}:${closeRes?.orderId || 'flat'}`,
@@ -1379,6 +1517,14 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
       try {
         const stopRes = await updateBybitTrailingStop(symbol, side, nextStop);
         if (stopRes.alreadyClosed) {
+          const pnlInfo = await resolveClosedTradePnl(
+            symbol,
+            trade,
+            side,
+            effectivePrice,
+            null,
+            liveOrdersEnabled
+          );
           await markTradeClosedSafe(symbol, 'exchange_position_closed');
           await safeSendTradeAlert(
             formatTradeClosedAlert({
@@ -1386,10 +1532,14 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
               side,
               network: env.network,
               reason: 'exchange_position_closed',
-              entryPrice: Number(trade.entry_price || 0),
-              exitPrice: effectivePrice,
+              entryPrice: pnlInfo.entryPrice,
+              exitPrice: pnlInfo.exitPrice,
               stopLoss: prevStop,
-              takeProfit: Number(trade.take_profit || 0)
+              takeProfit: Number(trade.take_profit || 0),
+              qty: pnlInfo.qty,
+              pnlUsd: pnlInfo.pnlUsd,
+              pnlPercent: pnlInfo.pnlPercent,
+              pnlEstimated: pnlInfo.pnlEstimated
             }),
             `trade-closed:${symbol}:${trade.id || prevStop}:sl-sync-closed`,
             TRADE_ALERT_DEDUPE_TTL_MS
