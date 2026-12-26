@@ -485,7 +485,8 @@ async function prewarmTradingViewRatings(
   {
     timeoutMs = TV_PREWARM_WAIT_MS,
     ignoreUnavailableCache = false,
-    retryMissing = false
+    retryMissing = false,
+    priority = false
   } = {}
 ) {
   if (
@@ -519,7 +520,8 @@ async function prewarmTradingViewRatings(
       const batchPromise = Promise.resolve()
         .then(() =>
           getTradingViewRatingsBatch(targetSymbols, {
-            ignoreUnavailableCache: bypassUnavailable
+            ignoreUnavailableCache: bypassUnavailable,
+            priority
           })
         )
         .then((res) => (res instanceof Map ? res : new Map()))
@@ -548,7 +550,7 @@ async function prewarmTradingViewRatings(
 
       const partial =
         typeof getCachedTradingViewRatings === 'function'
-          ? getCachedTradingViewRatings(targetSymbols)
+          ? getCachedTradingViewRatings(targetSymbols, { allowStale: true })
           : new Map();
       console.warn(
         `[strategyEngine] TradingView batch prewarm hit ${budgetMs}ms budget ` +
@@ -610,7 +612,8 @@ function attachTvRatingsToRoots(roots, tvRatingsBySymbol) {
       ? getCachedTradingViewRatings(
           roots
             .map((root) => String(root?.symbol || '').trim().toUpperCase())
-            .filter(Boolean)
+            .filter(Boolean),
+          { allowStale: true }
         )
       : new Map();
 
@@ -620,9 +623,19 @@ function attachTvRatingsToRoots(roots, tvRatingsBySymbol) {
       return root;
     }
 
+    const primaryRating = map
+      ? map.get(cleanSymbol) || map.get(root.symbol)
+      : null;
+    const fallbackRating =
+      cachedFallback instanceof Map ? cachedFallback.get(cleanSymbol) : null;
     const rating =
-      (map ? map.get(cleanSymbol) || map.get(root.symbol) : null) ||
-      (cachedFallback instanceof Map ? cachedFallback.get(cleanSymbol) : null);
+      primaryRating?.available === true &&
+      Number.isFinite(Number(primaryRating.score))
+        ? primaryRating
+        : fallbackRating?.available === true &&
+            Number.isFinite(Number(fallbackRating.score))
+          ? fallbackRating
+          : null;
 
     if (
       rating?.available === true &&
@@ -1522,7 +1535,8 @@ async function flushLiveRootSummaryQueue() {
   const tvRatingsBySymbol = await prewarmTradingViewRatings(unseenRoots, {
     timeoutMs: TV_SUMMARY_WAIT_MS,
     ignoreUnavailableCache: true,
-    retryMissing: false
+    retryMissing: false,
+    priority: true
   });
   const enrichedRoots = attachTvRatingsToRoots(unseenRoots, tvRatingsBySymbol);
 
@@ -2803,8 +2817,25 @@ async function sendSummaryWithTvAndDispatch(
     tvRatingsBySymbol = await prewarmTradingViewRatings(targetSummary, {
       timeoutMs: TV_SUMMARY_WAIT_MS,
       ignoreUnavailableCache: true,
-      retryMissing: false
+      retryMissing: false,
+      priority: true
     });
+    const enrichedSummary = attachTvRatingsToRoots(
+      targetSummary,
+      tvRatingsBySymbol
+    );
+    const missingTvSymbols = enrichedSummary
+      .filter((root) => root?.tvScoreAvailable !== true)
+      .map((root) => root.symbol)
+      .filter(Boolean);
+    if (missingTvSymbols.length > 0) {
+      const covered = enrichedSummary.length - missingTvSymbols.length;
+      console.warn(
+        `[strategyEngine] ${scanType} summary tvScore coverage: ` +
+          `${covered}/${enrichedSummary.length} ` +
+          `(missing: ${missingTvSymbols.join(', ')})`
+      );
+    }
     const summarySymbols = new Set(
       targetSummary.map((root) => String(root?.symbol || '').trim().toUpperCase())
     );
@@ -2813,22 +2844,22 @@ async function sendSummaryWithTvAndDispatch(
         root?.symbol &&
         !summarySymbols.has(String(root.symbol).trim().toUpperCase())
     );
-    if (extraRoots.length > 0) {
-      void prewarmTradingViewRatings(extraRoots, {
-        timeoutMs: TV_PREWARM_WAIT_MS
-      });
-    }
     await Promise.all([
-      sendRootSummary(
-        attachTvRatingsToRoots(targetSummary, tvRatingsBySymbol),
-        scanType,
-        { scanStartedAt, alreadyFilteredUnseen: scanType !== 'startup' }
-      ),
+      sendRootSummary(enrichedSummary, scanType, {
+        scanStartedAt,
+        alreadyFilteredUnseen: scanType !== 'startup'
+      }),
       dispatchRoots(roots, {
         skipPrewarm: true,
         tvRatingsBySymbol
       })
     ]);
+    if (extraRoots.length > 0) {
+      void prewarmTradingViewRatings(extraRoots, {
+        timeoutMs: TV_PREWARM_WAIT_MS,
+        priority: false
+      });
+    }
   } else {
     await Promise.all([
       sendRootSummary([], scanType, {
