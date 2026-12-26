@@ -76,6 +76,54 @@ function formatTvRating(signal) {
   return `${raw} / 1${percent} (${signal.tvScoreLabel || 'unrated'})`;
 }
 
+function formatAdxSnapshot(snapshot, passKey = 'passGate') {
+  if (!snapshot || snapshot.available !== true || !Number.isFinite(Number(snapshot.adx))) {
+    const tfLabel = snapshot?.timeframe ? ` (${formatTimeframe(snapshot.timeframe)})` : '';
+    return `N/A${tfLabel}`;
+  }
+
+  const tfLabel = formatTimeframe(snapshot.timeframe || '240');
+  const adx = Number(snapshot.adx).toFixed(1);
+  const prevAdx = Number.isFinite(Number(snapshot.prevAdx))
+    ? Number(snapshot.prevAdx).toFixed(1)
+    : null;
+  const arrow = snapshot.rising ? '↑' : '↓';
+  const plusDi = Number.isFinite(Number(snapshot.plusDi))
+    ? Number(snapshot.plusDi).toFixed(1)
+    : 'N/A';
+  const minusDi = Number.isFinite(Number(snapshot.minusDi))
+    ? Number(snapshot.minusDi).toFixed(1)
+    : 'N/A';
+  const diCmp = snapshot.bullishDi ? '>' : '≤';
+  const mark = snapshot[passKey] ? '✓' : '✗';
+  const trendPart = prevAdx !== null ? `${prevAdx}→${adx}${arrow}` : `${adx}${arrow}`;
+
+  return `${tfLabel} ${trendPart} | +DI ${plusDi} ${diCmp} -DI ${minusDi} [${mark}]`;
+}
+
+function formatOpenInterestLine(oi) {
+  if (!oi || oi.available !== true) {
+    return 'N/A (1h)';
+  }
+
+  const oiPct = Number.isFinite(Number(oi.oiChangePct))
+    ? `${Number(oi.oiChangePct) >= 0 ? '+' : ''}${Number(oi.oiChangePct).toFixed(2)}%`
+    : 'N/A';
+  const pricePct = Number.isFinite(Number(oi.priceChangePct))
+    ? `${Number(oi.priceChangePct) >= 0 ? '+' : ''}${Number(oi.priceChangePct).toFixed(2)}%`
+    : 'N/A';
+
+  const statusLabels = {
+    new_longs: 'New Longs ✓',
+    short_cover: 'Short Cover',
+    new_shorts: 'New Shorts',
+    long_exit: 'Long Exit'
+  };
+  const label = statusLabels[oi.status] || (oi.bullish ? 'New Longs ✓' : 'Mixed');
+
+  return `1h ${oiPct} | Price ${pricePct} (${label})`;
+}
+
 function formatSummaryTelegram(signals) {
   const entries = dedupeSummarySignals(signals);
 
@@ -129,12 +177,6 @@ function formatIsoTime(raw) {
   return Number.isNaN(date.getTime()) ? 'N/A' : date.toISOString();
 }
 
-function formatOpenPrice(raw) {
-  const number = Number(raw);
-
-  return Number.isFinite(number) && number > 0 ? String(number) : 'N/A';
-}
-
 function formatPriceValue(raw) {
   const number = Number(raw);
   return Number.isFinite(number) && number > 0 ? String(number) : null;
@@ -148,7 +190,7 @@ function formatMtfAlignmentAlert(signal) {
     null;
   const latestFlipTf = rawFlipTf ? formatTimeframe(rawFlipTf) : 'none';
 
-  return [
+  const lines = [
     `MTF Alignment Alert: ${signal.symbol}`,
     `Time: ${signal.time || new Date().toISOString()}`,
     `1D Trigger: ${signal.reason || 'n/a'}`,
@@ -159,7 +201,19 @@ function formatMtfAlignmentAlert(signal) {
     )}`,
     `TradingView technical rating: ${formatTvRating(signal)}`,
     `Custom score: ${signal.customScore ?? 'N/A'} (${signal.customScoreLabel || 'unrated'})`,
-    `MTF status: ${signal.mtfStatus || 'neutral'} [${tfString}]`,
+    `MTF status: ${signal.mtfStatus || 'neutral'} [${tfString}]`
+  ];
+
+  if (signal.adx) {
+    lines.push(`ADX Trend Gate: ${formatAdxSnapshot(signal.adx.trendGate, 'passGate')}`);
+    lines.push(`ADX Trigger: ${formatAdxSnapshot(signal.adx.trigger, 'passTrigger')}`);
+  }
+
+  if (signal.openInterest) {
+    lines.push(`OI: ${formatOpenInterestLine(signal.openInterest)}`);
+  }
+
+  lines.push(
     `Price: ${signal.price ?? 'N/A'}`,
     `Volume 24h: ${signal.volume24h ?? 'N/A'}`,
     `Spread: ${signal.spreadPct ?? 'N/A'}`,
@@ -169,7 +223,9 @@ function formatMtfAlignmentAlert(signal) {
     `Action: ${
       signal.action || (signal.decision === 'accept' ? 'open' : 'monitor')
     }`
-  ].join('\n');
+  );
+
+  return lines.join('\n');
 }
 
 function formatRecommendationTelegram(item) {
@@ -277,24 +333,65 @@ function formatTradeExitReason(reason) {
     stop_loss_hit: 'Stop Loss Hit',
     close_below_14ma: 'Close Below 14MA',
     close_above_14ma: 'Close Above 14MA',
-    exchange_position_closed: 'Exchange Position Closed (SL/TP/Manual)',
-    close_least_profitable_before_boundary:
-      'Pre-Boundary Slot Rotation (Least Profitable)'
+    exchange_position_closed: 'Exchange Position Closed (SL/TP/Manual)'
   };
 
-  if (labels[raw]) {
-    return `${labels[raw]} (${raw})`;
+  return labels[raw] ? `${labels[raw]} (${raw})` : raw;
+}
+
+function formatPnlLine(payload = {}) {
+  const rawUsd = payload.pnlUsd;
+  const rawPct = payload.pnlPercent;
+  const hasUsd =
+    rawUsd !== undefined &&
+    rawUsd !== null &&
+    rawUsd !== '' &&
+    Number.isFinite(Number(rawUsd));
+  const hasPct =
+    rawPct !== undefined &&
+    rawPct !== null &&
+    rawPct !== '' &&
+    Number.isFinite(Number(rawPct));
+
+  const entry = Number(payload.entryPrice || 0);
+  const exit = Number(payload.exitPrice || 0);
+  const qty = Number(payload.qty || 0);
+  const isShort = String(payload.side || 'long').toLowerCase() === 'short';
+
+  let usd = hasUsd ? Number(rawUsd) : null;
+  let pct = hasPct ? Number(rawPct) : null;
+  let estimated = payload.pnlEstimated === true;
+
+  if (entry > 0 && exit > 0) {
+    if (pct === null) {
+      pct = isShort
+        ? ((entry - exit) / entry) * 100
+        : ((exit - entry) / entry) * 100;
+      estimated = true;
+    }
+    if (usd === null && qty > 0) {
+      usd = isShort ? (entry - exit) * qty : (exit - entry) * qty;
+      estimated = true;
+    }
   }
 
-  const maMatch = raw.match(/^close_(below|above)_(\d+)(sma|ema|ma)$/i);
-  if (maMatch) {
-    const dir = maMatch[1].toLowerCase() === 'above' ? 'Above' : 'Below';
-    const period = maMatch[2];
-    const maType = maMatch[3].toUpperCase();
-    return `Close ${dir} ${period}${maType} (${raw})`;
+  if (usd === null && pct === null) {
+    return 'P/L: N/A';
   }
 
-  return raw;
+  const refVal = usd !== null ? usd : pct;
+  const tag = refVal > 0 ? 'PROFIT' : refVal < 0 ? 'LOSS' : 'BREAKEVEN';
+  const parts = [];
+
+  if (usd !== null) {
+    parts.push(`${usd >= 0 ? '+' : '-'}$${Math.abs(usd).toFixed(2)}`);
+  }
+  if (pct !== null) {
+    parts.push(`${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`);
+  }
+
+  const suffix = estimated ? ' (est.)' : '';
+  return `P/L: ${parts.join(' | ')} [${tag}]${suffix}`;
 }
 
 function formatTradeClosedAlert(payload = {}) {
@@ -319,6 +416,7 @@ function formatTradeClosedAlert(payload = {}) {
   if (exitStr) {
     lines.push(`Exit Price: ${exitStr}`);
   }
+  lines.push(formatPnlLine(payload));
   const slStr = formatPriceValue(payload.stopLoss);
   if (slStr) {
     lines.push(`SL at Close: ${slStr}`);
