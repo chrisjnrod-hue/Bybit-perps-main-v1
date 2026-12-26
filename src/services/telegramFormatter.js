@@ -15,10 +15,10 @@ function formatMtfValues(mtfValues = {}) {
     .map(([tf, status]) => {
       const mark =
         status === 'bullish'
-          ? 'âœ“'
+          ? 'OK'
           : status === 'neutral'
-            ? 'â€“'
-            : 'âœ—';
+            ? '-'
+            : 'X';
 
       return `${formatTimeframe(tf)}: ${mark}`;
     })
@@ -76,52 +76,57 @@ function formatTvRating(signal) {
   return `${raw} / 1${percent} (${signal.tvScoreLabel || 'unrated'})`;
 }
 
-function formatAdxSnapshot(snapshot, passKey = 'passGate') {
+function formatAdxSnapshot(snapshot, label = 'Gate', passKey = 'passGate') {
+  const tfLabel = snapshot?.timeframe ? formatTimeframe(snapshot.timeframe) : '';
+  const prefix = tfLabel ? `ADX ${tfLabel} (${label}):` : `ADX (${label}):`;
+
   if (!snapshot || snapshot.available !== true || !Number.isFinite(Number(snapshot.adx))) {
-    const tfLabel = snapshot?.timeframe ? ` (${formatTimeframe(snapshot.timeframe)})` : '';
-    return `N/A${tfLabel}`;
+    return `${prefix} N/A`;
   }
 
-  const tfLabel = formatTimeframe(snapshot.timeframe || '240');
   const adx = Number(snapshot.adx).toFixed(1);
   const prevAdx = Number.isFinite(Number(snapshot.prevAdx))
     ? Number(snapshot.prevAdx).toFixed(1)
     : null;
-  const arrow = snapshot.rising ? 'â†‘' : 'â†“';
+  const dir = snapshot.rising ? 'UP' : 'DOWN';
   const plusDi = Number.isFinite(Number(snapshot.plusDi))
     ? Number(snapshot.plusDi).toFixed(1)
     : 'N/A';
   const minusDi = Number.isFinite(Number(snapshot.minusDi))
     ? Number(snapshot.minusDi).toFixed(1)
     : 'N/A';
-  const diCmp = snapshot.bullishDi ? '>' : 'â‰¤';
-  const mark = snapshot[passKey] ? 'âœ“' : 'âœ—';
-  const trendPart = prevAdx !== null ? `${prevAdx}â†’${adx}${arrow}` : `${adx}${arrow}`;
+  const diCmp = snapshot.bullishDi ? '>' : '<=';
+  const status = snapshot[passKey] ? 'PASS' : 'FAIL';
+  const trendPart =
+    prevAdx !== null ? `${prevAdx} -> ${adx} (${dir})` : `${adx} (${dir})`;
 
-  return `${tfLabel} ${trendPart} | +DI ${plusDi} ${diCmp} -DI ${minusDi} [${mark}]`;
+  return `${prefix} ${status} | ${trendPart} | +DI ${plusDi} ${diCmp} -DI ${minusDi}`;
 }
 
 function formatOpenInterestLine(oi) {
   if (!oi || oi.available !== true) {
-    return 'N/A (1h)';
+    return 'OI 1h: N/A';
   }
 
-  const oiPct = Number.isFinite(Number(oi.oiChangePct))
-    ? `${Number(oi.oiChangePct) >= 0 ? '+' : ''}${Number(oi.oiChangePct).toFixed(2)}%`
+  const rawOiPct = Number(oi.oiChangePct);
+  const rawPricePct = Number(oi.priceChangePct);
+  const oiPct = Number.isFinite(rawOiPct)
+    ? `${rawOiPct >= 0 ? '+' : ''}${rawOiPct.toFixed(2)}%`
     : 'N/A';
-  const pricePct = Number.isFinite(Number(oi.priceChangePct))
-    ? `${Number(oi.priceChangePct) >= 0 ? '+' : ''}${Number(oi.priceChangePct).toFixed(2)}%`
+  const pricePct = Number.isFinite(rawPricePct)
+    ? `${rawPricePct >= 0 ? '+' : ''}${rawPricePct.toFixed(2)}%`
     : 'N/A';
 
   const statusLabels = {
-    new_longs: 'New Longs âœ“',
+    new_longs: 'New Longs',
     short_cover: 'Short Cover',
     new_shorts: 'New Shorts',
     long_exit: 'Long Exit'
   };
-  const label = statusLabels[oi.status] || (oi.bullish ? 'New Longs âœ“' : 'Mixed');
+  const status = oi.bullish ? 'PASS' : 'FAIL';
+  const label = statusLabels[oi.status] || (oi.bullish ? 'New Longs' : 'Mixed');
 
-  return `1h ${oiPct} | Price ${pricePct} (${label})`;
+  return `OI 1h: ${status} | OI ${oiPct} | Price ${pricePct} (${label})`;
 }
 
 function formatSummaryTelegram(signals) {
@@ -205,12 +210,12 @@ function formatMtfAlignmentAlert(signal) {
   ];
 
   if (signal.adx) {
-    lines.push(`ADX Trend Gate: ${formatAdxSnapshot(signal.adx.trendGate, 'passGate')}`);
-    lines.push(`ADX Trigger: ${formatAdxSnapshot(signal.adx.trigger, 'passTrigger')}`);
+    lines.push(formatAdxSnapshot(signal.adx.trendGate, 'Gate', 'passGate'));
+    lines.push(formatAdxSnapshot(signal.adx.trigger, 'Trigger', 'passTrigger'));
   }
 
   if (signal.openInterest) {
-    lines.push(`OI: ${formatOpenInterestLine(signal.openInterest)}`);
+    lines.push(formatOpenInterestLine(signal.openInterest));
   }
 
   lines.push(
@@ -245,13 +250,13 @@ function formatRecommendationTelegram(item) {
 
   const adxData = item.adx || item.plan?.adx || null;
   if (adxData) {
-    lines.push(`ADX Trend Gate: ${formatAdxSnapshot(adxData.trendGate, 'passGate')}`);
-    lines.push(`ADX Trigger: ${formatAdxSnapshot(adxData.trigger, 'passTrigger')}`);
+    lines.push(formatAdxSnapshot(adxData.trendGate, 'Gate', 'passGate'));
+    lines.push(formatAdxSnapshot(adxData.trigger, 'Trigger', 'passTrigger'));
   }
 
   const oiData = item.openInterest || item.plan?.openInterest || null;
   if (oiData) {
-    lines.push(`OI: ${formatOpenInterestLine(oiData)}`);
+    lines.push(formatOpenInterestLine(oiData));
   }
 
   lines.push(`Liquidity: ${item.liquidity}`, `Reason: ${item.reason}`);
