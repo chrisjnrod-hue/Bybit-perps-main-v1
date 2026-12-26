@@ -10,6 +10,7 @@ const { fetchOpenInterestHistory } = require('./bybitRest');
 const {
   checkLiquidity,
   getAccountEquity,
+  calculateTargetPositionNotional,
   isLiquidityCheckEnabled: guardIsLiquidityCheckEnabled,
   CONFIG: liquidityConfig
 } = require('./liquidityGuard');
@@ -635,7 +636,15 @@ async function evaluateLiquiditySafe(
       Number(liquidityConfig?.stopLossPercentage) > 0
         ? Number(liquidityConfig.stopLossPercentage)
         : 0.015;
-    const targetPositionUsd = (totalEquityUsd * riskPct) / slPct;
+    const targetPositionUsd =
+      typeof calculateTargetPositionNotional === 'function'
+        ? calculateTargetPositionNotional(totalEquityUsd, {
+            leverage: config.DEFAULT_LEVERAGE,
+            maxOpenTrades: config.MAX_OPEN_TRADES,
+            stopLossPercentage: slPct,
+            riskPercentage: riskPct
+          }).rawPositionNotional
+        : (totalEquityUsd * riskPct) / slPct;
 
     const checked = checkLiquidity(
       {
