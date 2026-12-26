@@ -181,6 +181,24 @@ const CONFIG = {
   scanIntervalMs: Number(userConfig.scanIntervalMs ?? 60000) // Auto-scan every 60 seconds when run directly
 };
 
+function isLiquidityCheckEnabled() {
+  const raw =
+    process.env.LIQUIDITY_CHECK_ENABLED !== undefined
+      ? process.env.LIQUIDITY_CHECK_ENABLED
+      : userConfig.LIQUIDITY_CHECK_ENABLED;
+
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return true;
+  }
+
+  if (typeof raw === 'boolean') {
+    return raw;
+  }
+
+  const normalized = String(raw).trim().toLowerCase();
+  return !['false', '0', 'no', 'off'].includes(normalized);
+}
+
 // Runtime state tracker & short-TTL equity cache
 let currentOpenTrades = 0;
 const equityCache = new Map();
@@ -347,6 +365,10 @@ function checkLiquidity(symbolInfo = {}, targetPositionUsd = 0) {
 
   if (!Number.isFinite(targetPositionUsd) || targetPositionUsd <= 0) {
     return { valid: false, reason: 'invalid_target_position' };
+  }
+
+  if (!isLiquidityCheckEnabled()) {
+    return { valid: true, reason: 'liquidity_check_disabled' };
   }
 
   if (!Number.isFinite(spreadPct) || spreadPct < 0 || spreadPct > CONFIG.maxAllowedSpreadPct) {
@@ -601,12 +623,16 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
       : 'Buy';
 
   try {
+    const liquidityCheckEnabled = isLiquidityCheckEnabled();
+
     // Run cached/deduplicated equity lookup and 50-level order-book fetch in parallel
     const [{ totalEquityUsd, network }, book] = await Promise.all([
       getAccountEquity(CONFIG.accountType, {
         forceRefresh: options.forceRefreshEquity === true
       }),
-      analyzeOrderBook(symbol, normalizedSide)
+      liquidityCheckEnabled
+        ? analyzeOrderBook(symbol, normalizedSide)
+        : analyzeOrderBook(symbol, normalizedSide).catch(() => null)
     ]);
 
     if (!Number.isFinite(totalEquityUsd) || totalEquityUsd <= 0) {
@@ -620,18 +646,30 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
     const riskAmountUsd = totalEquityUsd * CONFIG.riskPercentage;
     const rawPositionNotional = riskAmountUsd / CONFIG.stopLossPercentage;
 
-    // Guard A: Spread Check
-    if (!Number.isFinite(book.spreadPct) || book.spreadPct < 0 || book.spreadPct > CONFIG.maxAllowedSpreadPct) {
+    // Guard A: Spread Check (skipped when LIQUIDITY_CHECK_ENABLED=false)
+    if (
+      liquidityCheckEnabled &&
+      (!Number.isFinite(book?.spreadPct) ||
+        book.spreadPct < 0 ||
+        book.spreadPct > CONFIG.maxAllowedSpreadPct)
+    ) {
       return {
         execute: false,
         reason: 'EXCESSIVE_SPREAD',
-        spreadPct: Number.isFinite(book.spreadPct) ? Number(book.spreadPct.toFixed(4)) : null
+        spreadPct: Number.isFinite(book?.spreadPct)
+          ? Number(book.spreadPct.toFixed(4))
+          : null
       };
     }
 
-    // Guard B: Adaptive Order Book Impact Cap (prevents slippage on thin books)
-    const maxSafeNotional = book.targetDepthValueUsd * CONFIG.maxDepthImpact;
-    const finalPositionNotional = Math.min(rawPositionNotional, maxSafeNotional);
+    // Guard B: Adaptive Order Book Impact Cap (skipped when LIQUIDITY_CHECK_ENABLED=false)
+    const maxSafeNotional =
+      liquidityCheckEnabled && book
+        ? book.targetDepthValueUsd * CONFIG.maxDepthImpact
+        : rawPositionNotional;
+    const finalPositionNotional = liquidityCheckEnabled
+      ? Math.min(rawPositionNotional, maxSafeNotional)
+      : rawPositionNotional;
 
     // Guard C: Bybit Minimum Notional Enforcement
     if (!Number.isFinite(finalPositionNotional) || finalPositionNotional < CONFIG.minNotional) {
@@ -645,21 +683,32 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
       };
     }
 
-    const referencePrice =
-      normalizedSide === 'Buy' ? book.bestAsk : book.bestBid;
+    const referencePrice = book
+      ? normalizedSide === 'Buy'
+        ? book.bestAsk
+        : book.bestBid
+      : Number(options.referencePrice || options.price || 0);
 
-    // Guard D: Expected Execution Slippage Check (SLIPPAGE_PERCENT)
+    // Guard D: Expected Execution Slippage Check (skipped when LIQUIDITY_CHECK_ENABLED=false)
     const maxSlippagePct = Number(
       process.env.SLIPPAGE_PERCENT ?? userConfig.SLIPPAGE_PERCENT ?? CONFIG.maxSlippagePct
     );
-    const levels = normalizedSide === 'Buy' ? book.asks : book.bids;
-    const slippageEstimate = estimateBookSlippagePct(
-      levels,
-      finalPositionNotional,
-      referencePrice,
-      normalizedSide
-    );
+    const levels = book
+      ? normalizedSide === 'Buy'
+        ? book.asks
+        : book.bids
+      : [];
+    const slippageEstimate =
+      liquidityCheckEnabled && book
+        ? estimateBookSlippagePct(
+            levels,
+            finalPositionNotional,
+            referencePrice,
+            normalizedSide
+          )
+        : { vwapPrice: referencePrice, slippagePct: 0, filledUsd: finalPositionNotional, unfilledUsd: 0 };
     if (
+      liquidityCheckEnabled &&
       Number.isFinite(maxSlippagePct) &&
       maxSlippagePct > 0 &&
       (slippageEstimate.unfilledUsd > 0.01 ||
@@ -685,10 +734,16 @@ async function evaluateAndSizeTrade(symbol, side = 'Buy', options = {}) {
       expectedSlippagePct: Number(slippageEstimate.slippagePct.toFixed(4)),
       estimatedQty:
         referencePrice > 0 ? finalPositionNotional / referencePrice : 0,
-      scaledDownForDepth: finalPositionNotional < rawPositionNotional,
-      spreadPct: Number(book.spreadPct.toFixed(4)),
-      targetDepthValueUsd: Number(book.targetDepthValueUsd.toFixed(2)),
-      reason: 'OK'
+      scaledDownForDepth:
+        liquidityCheckEnabled && finalPositionNotional < rawPositionNotional,
+      liquidityCheckEnabled,
+      spreadPct: Number.isFinite(book?.spreadPct)
+        ? Number(book.spreadPct.toFixed(4))
+        : null,
+      targetDepthValueUsd: Number.isFinite(book?.targetDepthValueUsd)
+        ? Number(book.targetDepthValueUsd.toFixed(2))
+        : null,
+      reason: liquidityCheckEnabled ? 'OK' : 'OK_LIQUIDITY_CHECK_DISABLED'
     };
   } catch (error) {
     console.error(`evaluateAndSizeTrade failed for ${symbol}:`, error.message);
@@ -711,5 +766,6 @@ module.exports = {
   analyzeOrderBook,
   evaluateAndSizeTrade,
   setCurrentOpenTrades,
-  getCurrentOpenTrades
+  getCurrentOpenTrades,
+  isLiquidityCheckEnabled
 };
