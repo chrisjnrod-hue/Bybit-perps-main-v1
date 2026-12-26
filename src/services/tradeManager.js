@@ -1,8 +1,48 @@
 const config = require('../config');
 const {
   CONFIG: liquidityConfig,
-  resolveBybitNetwork
+  resolveBybitNetwork,
+  isLiquidityCheckEnabled: guardIsLiquidityCheckEnabled
 } = require('./liquidityGuard');
+
+function isLiquidityCheckEnabled() {
+  if (typeof guardIsLiquidityCheckEnabled === 'function') {
+    return guardIsLiquidityCheckEnabled();
+  }
+  const raw =
+    config.LIQUIDITY_CHECK_ENABLED !== undefined
+      ? config.LIQUIDITY_CHECK_ENABLED
+      : process.env.LIQUIDITY_CHECK_ENABLED;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return true;
+  }
+  if (typeof raw === 'boolean') return raw;
+  return !['false', '0', 'no', 'off'].includes(
+    String(raw).trim().toLowerCase()
+  );
+}
+
+function isAdxEnabled() {
+  const raw =
+    config.ENABLE_ADX !== undefined
+      ? config.ENABLE_ADX
+      : process.env.ENABLE_ADX;
+  if (typeof raw === 'boolean') return raw;
+  return ['1', 'true', 'yes', 'on'].includes(
+    String(raw ?? '').trim().toLowerCase()
+  );
+}
+
+function isOiFilterEnabled() {
+  const raw =
+    config.ENABLE_OI_FILTER !== undefined
+      ? config.ENABLE_OI_FILTER
+      : process.env.ENABLE_OI_FILTER;
+  if (typeof raw === 'boolean') return raw;
+  return ['1', 'true', 'yes', 'on'].includes(
+    String(raw ?? '').trim().toLowerCase()
+  );
+}
 
 function getMinimumTvScore() {
   // MIN_TV_SCORE is the native TradingView -1..1 rating threshold.
@@ -67,34 +107,92 @@ function shouldOpenTrade(signal, market) {
     };
   }
 
-  const volume24hUsd = Number(market?.volume24hUsd || 0);
-  const spreadPct = Number(market?.spreadPct);
-  const topOfBookDepthUsd = Number(market?.topOfBookDepthUsd || 0);
-  const maxSpreadPct = getMaxAllowedSpreadPct();
+  if (isAdxEnabled()) {
+    const gate = signal.adx?.trendGate;
+    const trigger = signal.adx?.trigger;
 
-  if (!Number.isFinite(volume24hUsd) || volume24hUsd <= 0) {
-    return { open: false, reason: 'no volume' };
+    if (!gate || gate.available !== true) {
+      return {
+        open: false,
+        reason: `ADX trend gate (${gate?.timeframe || config.ADX_TREND_GATE_TF || '240'}) unavailable`
+      };
+    }
+
+    if (!gate.passGate) {
+      return {
+        open: false,
+        reason: `ADX trend gate failed (${gate.timeframe}: ADX ${gate.adx}, +DI ${gate.plusDi} vs -DI ${gate.minusDi})`
+      };
+    }
+
+    if (!trigger || trigger.available !== true) {
+      return {
+        open: false,
+        reason: `ADX expansion trigger (${trigger?.timeframe || config.ADX_TRIGGER_TF || '15'}) unavailable`
+      };
+    }
+
+    if (!trigger.passTrigger) {
+      return {
+        open: false,
+        reason: `ADX trigger failed (${trigger.timeframe}: ${trigger.prevAdx}→${trigger.adx}, +DI ${trigger.plusDi} vs -DI ${trigger.minusDi})`
+      };
+    }
   }
 
-  if (!Number.isFinite(spreadPct) || spreadPct < 0 || spreadPct > maxSpreadPct) {
-    return {
-      open: false,
-      reason: `spread ${Number.isFinite(spreadPct) ? spreadPct.toFixed(4) : 'N/A'}% exceeds max ${maxSpreadPct}%`
-    };
+  if (isOiFilterEnabled()) {
+    const oi = signal.openInterest;
+    if (!oi || oi.available !== true) {
+      return {
+        open: false,
+        reason: '1h Open Interest data unavailable'
+      };
+    }
+
+    if (oi.bullish !== true) {
+      return {
+        open: false,
+        reason: `1h OI filter failed (OI ${Number(oi.oiChangePct).toFixed(2)}%, price ${Number(oi.priceChangePct).toFixed(2)}%, status=${oi.status})`
+      };
+    }
   }
 
-  if (!Number.isFinite(topOfBookDepthUsd) || topOfBookDepthUsd <= 0) {
-    return { open: false, reason: 'depth too low' };
+  if (isLiquidityCheckEnabled()) {
+    const volume24hUsd = Number(market?.volume24hUsd || 0);
+    const spreadPct = Number(market?.spreadPct);
+    const topOfBookDepthUsd = Number(market?.topOfBookDepthUsd || 0);
+    const maxSpreadPct = getMaxAllowedSpreadPct();
+
+    if (!Number.isFinite(volume24hUsd) || volume24hUsd <= 0) {
+      return { open: false, reason: 'no volume' };
+    }
+
+    if (!Number.isFinite(spreadPct) || spreadPct < 0 || spreadPct > maxSpreadPct) {
+      return {
+        open: false,
+        reason: `spread ${Number.isFinite(spreadPct) ? spreadPct.toFixed(4) : 'N/A'}% exceeds max ${maxSpreadPct}%`
+      };
+    }
+
+    if (!Number.isFinite(topOfBookDepthUsd) || topOfBookDepthUsd <= 0) {
+      return { open: false, reason: 'depth too low' };
+    }
   }
 
   return {
     open: true,
-    reason: 'meets TradingView, custom-score, and risk requirements'
+    reason: 'meets TradingView, custom-score, and configured filter requirements'
   };
 }
 
 function rankTradeCandidates(candidates = []) {
   return [...candidates].sort((a, b) => {
+    const aOi = a?.signal?.openInterest?.bullish === true ? 1 : 0;
+    const bOi = b?.signal?.openInterest?.bullish === true ? 1 : 0;
+    if (isOiFilterEnabled() && bOi !== aOi) {
+      return bOi - aOi;
+    }
+
     const aTv = Number(a?.signal?.tvScore);
     const bTv = Number(b?.signal?.tvScore);
     const tvDifference =
@@ -187,6 +285,8 @@ function buildTradePlan(signal, market, sizing = null) {
     topOfBookDepthUsd: Number(market?.topOfBookDepthUsd || 0),
     tvScore: Number(signal.tvScore),
     customScore: Number(signal.customScore),
+    adx: signal.adx || null,
+    openInterest: signal.openInterest || null,
     network: envInfo.network,
     orderBaseUrl: envInfo.baseUrl
   };
