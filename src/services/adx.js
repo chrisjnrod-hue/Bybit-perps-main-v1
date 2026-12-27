@@ -176,6 +176,39 @@ function calculateAdxSeries(candles = [], period = 14) {
   return series;
 }
 
+function applyLivePriceToLastCandle(
+  candles = [],
+  timeframe = '',
+  currentPrice = 0,
+  nowMs = Date.now()
+) {
+  const sorted = sortCandlesAsc(candles);
+  const livePrice = Number(currentPrice);
+  if (sorted.length === 0 || !Number.isFinite(livePrice) || livePrice <= 0) {
+    return sorted;
+  }
+
+  const last = sorted[sorted.length - 1];
+  const tfKey = normalizeTf(timeframe);
+  const tfMs = TF_MS[tfKey] || 0;
+  const openMs = getCandleTimeMs(last);
+
+  // Only mutate the latest candle if it is still forming (or has no timestamp)
+  const isForming = openMs === 0 || !tfMs || openMs + tfMs > nowMs;
+  if (!isForming) {
+    return sorted;
+  }
+
+  const next = [...sorted];
+  next[next.length - 1] = {
+    ...last,
+    high: Math.max(Number(last.high || livePrice), livePrice),
+    low: Math.min(Number(last.low || livePrice), livePrice),
+    close: livePrice
+  };
+  return next;
+}
+
 function evaluateAdx(candles = [], timeframe = '240', options = {}) {
   const period = Math.max(2, Math.trunc(Number(options.period) || 14));
   const minAdx = Number.isFinite(Number(options.minAdx))
@@ -183,18 +216,23 @@ function evaluateAdx(candles = [], timeframe = '240', options = {}) {
     : 18;
   const nowMs = Number(options.nowMs) > 0 ? Number(options.nowMs) : Date.now();
   const tf = normalizeTf(timeframe) || '240';
+  const includeLive = options.includeLive !== false;
 
-  const closed = getClosedCandles(candles, tf, nowMs);
-  const series = calculateAdxSeries(
-    closed.length >= period * 2 + 1 ? closed : candles,
-    period
-  );
+  const inputCandles = includeLive
+    ? applyLivePriceToLastCandle(candles, tf, options.currentPrice, nowMs)
+    : (() => {
+        const closed = getClosedCandles(candles, tf, nowMs);
+        return closed.length >= period * 2 + 1 ? closed : candles;
+      })();
+
+  const series = calculateAdxSeries(inputCandles, period);
 
   if (series.length < 2) {
     return {
       available: false,
       timeframe: tf,
       period,
+      isLive: includeLive,
       adx: null,
       prevAdx: null,
       plusDi: null,
@@ -224,6 +262,7 @@ function evaluateAdx(candles = [], timeframe = '240', options = {}) {
     available: true,
     timeframe: tf,
     period,
+    isLive: includeLive,
     adx: adxVal,
     prevAdx: prevAdxVal,
     plusDi: plusDiVal,
@@ -248,6 +287,6 @@ function evaluateAdx(candles = [], timeframe = '240', options = {}) {
 module.exports = {
   calculateAdxSeries,
   evaluateAdx,
-  getClosedCandles
+  getClosedCandles,
+  applyLivePriceToLastCandle
 };
-// === END OF FILE ===
