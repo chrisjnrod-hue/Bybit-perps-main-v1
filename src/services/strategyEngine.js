@@ -241,6 +241,8 @@ let lastScheduledCloseLeastSlotMs = 0;
 let tradeQueueTimer = null;
 let liveRootQueueTimer = null;
 let klineArrivalSeq = 0;
+let mainnetStartDailyOpenTime = 0;
+let mainnetGateOpenedLogged = false;
 let activeBatchScanPromise = Promise.resolve();
 
 const symbols = new Set();
@@ -377,8 +379,48 @@ function hasLiveAccountConfig() {
   );
 }
 
+function isMainnetExecution() {
+  if (typeof getExecutionEnv === 'function') {
+    const env = getExecutionEnv();
+    if (env && typeof env.isMainnet === 'boolean') {
+      return env.isMainnet;
+    }
+  }
+  const useTestnet = readBoolEnv(config.BYBIT_USE_TESTNET, false);
+  const useDemo = readBoolEnv(config.BYBIT_USE_DEMO, false);
+  const mainnet = readBoolEnv(config.MAINNET, true);
+  return mainnet && !useTestnet && !useDemo;
+}
+
+function isMainnetEntryGateOpen(nowMs = Date.now()) {
+  if (!isMainnetExecution() || mainnetStartDailyOpenTime <= 0) {
+    return true;
+  }
+
+  const currentDailyOpen = getCurrentDailyOpenTime(nowMs);
+  if (currentDailyOpen > mainnetStartDailyOpenTime) {
+    if (!mainnetGateOpenedLogged) {
+      mainnetGateOpenedLogged = true;
+      console.log(
+        `[strategyEngine] Mainnet live-entry gate opened at new 1D candle boundary (${new Date(currentDailyOpen).toISOString()}).`
+      );
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function isSwapWeakestEnabled() {
+  return readBoolEnv(config.SWAP_WEAKEST_TRADE_WHEN_FULL, false);
+}
+
 function shouldQueueTrades() {
-  return isOpenTradesEnabled() && hasLiveAccountConfig();
+  return (
+    isOpenTradesEnabled() &&
+    hasLiveAccountConfig() &&
+    isMainnetEntryGateOpen()
+  );
 }
 
 function isAlignmentConfirmationAlertEnabled() {
@@ -1344,16 +1386,9 @@ async function flushTradeCandidateQueue() {
         continue;
       }
 
-      const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
+      const maxOpenTrades = Math.max(1, Number(config.MAX_OPEN_TRADES || 3));
       const currentOpenTrades = await countOpenTrades();
-      const availableSlots = Math.max(
-        0,
-        maxOpenTrades - currentOpenTrades
-      );
-
-      if (availableSlots <= 0) {
-        continue;
-      }
+      let availableSlots = Math.max(0, maxOpenTrades - currentOpenTrades);
 
       const keyed = ranked.map((candidate) => ({
         ...candidate,
@@ -1380,13 +1415,9 @@ async function flushTradeCandidateQueue() {
       ]);
 
       const usedBySymbolKey = new Map();
-      const eligibleBatch = [];
+      const allEligible = [];
 
       for (let idx = 0; idx < keyed.length; idx += 1) {
-        if (eligibleBatch.length >= availableSlots) {
-          break;
-        }
-
         const item = keyed[idx];
         if (sentFlags[idx]) {
           continue;
@@ -1410,8 +1441,129 @@ async function flushTradeCandidateQueue() {
         }
 
         usedBySymbolKey.set(symKey, alreadyUsed + 1);
-        eligibleBatch.push(item);
+        allEligible.push(item);
       }
+
+      if (allEligible.length === 0) {
+        continue;
+      }
+
+      let swappedCandidate = null;
+      if (availableSlots <= 0) {
+        if (!isSwapWeakestEnabled() || typeof closeTradeBySymbol !== 'function') {
+          continue;
+        }
+
+        const openTrades = await listOpenTrades().catch(() => []);
+        if (!Array.isArray(openTrades) || openTrades.length === 0) {
+          continue;
+        }
+
+        const openSymbols = openTrades
+          .map((t) => String(t?.symbol || '').trim().toUpperCase())
+          .filter(Boolean);
+        const openSymbolsSet = new Set(openSymbols);
+        const openTvMap =
+          typeof getCachedTradingViewRatings === 'function'
+            ? getCachedTradingViewRatings(openSymbols, { allowStale: true })
+            : new Map();
+
+        const useVenuePrice =
+          typeof canExecuteLiveOrders === 'function' &&
+          canExecuteLiveOrders() &&
+          typeof getExecutionEnv === 'function' &&
+          Boolean(getExecutionEnv()?.isTestnet) &&
+          typeof fetchExecutionPrice === 'function';
+
+        const scoredOpen = [];
+        for (const trade of openTrades) {
+          const sym = String(trade?.symbol || '').trim().toUpperCase();
+          const entryPrice = Number(trade?.entry_price || 0);
+          if (!sym || !(entryPrice > 0)) {
+            continue;
+          }
+
+          let currentPrice = 0;
+          if (useVenuePrice) {
+            currentPrice = Number(await fetchExecutionPrice(sym).catch(() => 0));
+          }
+          if (!(currentPrice > 0)) {
+            const md = await getMarketDataSafe(sym, {
+              maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
+            });
+            currentPrice = Number(md?.lastPrice || 0);
+          }
+          if (!(currentPrice > 0)) {
+            continue;
+          }
+
+          const side = String(trade?.side || 'long').toLowerCase();
+          const pnlPct =
+            side === 'short'
+              ? ((entryPrice - currentPrice) / entryPrice) * 100
+              : ((currentPrice - entryPrice) / entryPrice) * 100;
+          const cachedTv = openTvMap.get(sym);
+          const tvScore = Number.isFinite(Number(cachedTv?.score))
+            ? Number(cachedTv.score)
+            : null;
+
+          scoredOpen.push({ trade, symbol: sym, currentPrice, pnlPct, tvScore });
+        }
+
+        if (scoredOpen.length === 0) {
+          continue;
+        }
+
+        // Weakest = lowest live P/L %; ties within 0.15% break by lowest TV score.
+        scoredOpen.sort((a, b) => {
+          if (Math.abs(a.pnlPct - b.pnlPct) > 0.15) {
+            return a.pnlPct - b.pnlPct;
+          }
+          const aTv = a.tvScore ?? -Infinity;
+          const bTv = b.tvScore ?? -Infinity;
+          return aTv - bTv;
+        });
+
+        const weakest = scoredOpen[0];
+        const bestCandidate = allEligible.find((item) => {
+          const candSym = String(item?.signal?.symbol || '').trim().toUpperCase();
+          return candSym && !openSymbolsSet.has(candSym);
+        });
+        if (!bestCandidate) {
+          continue;
+        }
+
+        const candidateTv = Number(bestCandidate.signal?.tvScore);
+        const isLosingWeakest = weakest.pnlPct < 0;
+        const candidateClearlyStronger =
+          Number.isFinite(candidateTv) &&
+          (weakest.tvScore === null || candidateTv > weakest.tvScore + 0.05);
+
+        if (!isLosingWeakest && !candidateClearlyStronger) {
+          continue;
+        }
+
+        const closed = await closeTradeBySymbol(
+          weakest.symbol,
+          'swap_weakest_for_stronger_signal',
+          weakest.currentPrice
+        );
+        if (!closed) {
+          continue;
+        }
+
+        console.log(
+          `[strategyEngine] Swapped weakest trade ${weakest.symbol} ` +
+            `(pnlPct=${weakest.pnlPct.toFixed(2)}%, tv=${weakest.tvScore ?? 'N/A'}) ` +
+            `for ${bestCandidate.signal.symbol} (tv=${Number.isFinite(candidateTv) ? candidateTv.toFixed(2) : 'N/A'}).`
+        );
+        swappedCandidate = bestCandidate;
+        availableSlots = 1;
+      }
+
+      const eligibleBatch = swappedCandidate
+        ? [swappedCandidate]
+        : allEligible.slice(0, availableSlots);
 
       if (eligibleBatch.length === 0) {
         continue;
@@ -3620,6 +3772,14 @@ async function bootstrapStrategy() {
   bybitWs.connect();
   bybitWs.subscribe(symbolList, TIMEFRAMES);
 
+  mainnetStartDailyOpenTime = getCurrentDailyOpenTime(Date.now());
+  mainnetGateOpenedLogged = false;
+  if (isMainnetExecution() && isOpenTradesEnabled() && hasLiveAccountConfig()) {
+    console.log(
+      `[strategyEngine] Mainnet live-entry gate active: waiting until next 1D candle open (${new Date(mainnetStartDailyOpenTime + BYBIT_TF_MS.D).toISOString()}) before opening new trades.`
+    );
+  }
+
   seedingHistory = true;
 
   try {
@@ -3688,4 +3848,4 @@ module.exports = {
   runDailyOpenBoundaryScan,
   runMtf5mAlignmentScan,
   runCloseLeastProfitableBeforeBoundary
-}
+};
