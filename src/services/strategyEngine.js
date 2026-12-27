@@ -1713,7 +1713,7 @@ async function flushLiveRootSummaryQueue() {
   const tvRatingsBySymbol = await prewarmTradingViewRatings(unseenRoots, {
     timeoutMs: TV_SUMMARY_WAIT_MS,
     ignoreUnavailableCache: true,
-    retryMissing: false,
+    retryMissing: true,
     priority: true
   });
   const enrichedRoots = attachTvRatingsToRoots(unseenRoots, tvRatingsBySymbol);
@@ -2995,7 +2995,7 @@ async function sendSummaryWithTvAndDispatch(
     tvRatingsBySymbol = await prewarmTradingViewRatings(targetSummary, {
       timeoutMs: TV_SUMMARY_WAIT_MS,
       ignoreUnavailableCache: true,
-      retryMissing: false,
+      retryMissing: true,
       priority: true
     });
     const enrichedSummary = attachTvRatingsToRoots(
