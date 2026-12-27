@@ -258,6 +258,10 @@ module.exports = {
     'CLOSE_LEAST_PROFITABLE_MINS_BEFORE_BOUNDARY',
     5
   ),
+  SWAP_WEAKEST_TRADE_WHEN_FULL: envBool(
+    'SWAP_WEAKEST_TRADE_WHEN_FULL',
+    false
+  ),
 
   // Scoring & Trade Filters
   MIN_TV_RATING: resolvedMinTvScore,
