@@ -125,6 +125,53 @@ function buildTickerCandidates(cleanSymbol) {
   return [...new Set(candidates)];
 }
 
+const DEFAULT_CRYPTO_ENDPOINT = 'https://scanner.tradingview.com/crypto/scan';
+const DEFAULT_GLOBAL_ENDPOINT = 'https://scanner.tradingview.com/global/scan';
+const DEFAULT_TRADFI_ENDPOINT = 'https://scanner.tradingview.com/america/scan';
+let lastBackoffLogAt = 0;
+let lastBlockedReason = '';
+
+function isTradfiFallbackEnabled() {
+  if (config.TRADINGVIEW_TRADFI_FALLBACK_ENABLED === undefined) {
+    return true;
+  }
+  return isEnabled(config.TRADINGVIEW_TRADFI_FALLBACK_ENABLED);
+}
+
+function buildTradfiTickerCandidates(cleanSymbol) {
+  if (!isTradfiFallbackEnabled() || !cleanSymbol || cleanSymbol.includes(':')) {
+    return [];
+  }
+
+  let base = cleanSymbol.endsWith('.P')
+    ? cleanSymbol.slice(0, -2)
+    : cleanSymbol;
+
+  if (base.endsWith('USDT')) {
+    base = base.slice(0, -4);
+  } else if (base.endsWith('USDC')) {
+    base = base.slice(0, -4);
+  } else if (base.endsWith('USD')) {
+    base = base.slice(0, -3);
+  } else {
+    return [];
+  }
+
+  // Only attempt US equity/ETF scanner for clean 1-5 letter stock/ETF tickers.
+  if (!/^[A-Z]{1,5}$/.test(base)) {
+    return [];
+  }
+
+  return [
+    `NASDAQ:${base}`,
+    `NYSE:${base}`,
+    `AMEX:${base}`,
+    `BATS:${base}`,
+    `CBOE:${base}`,
+    `ARCA:${base}`
+  ];
+}
+
 function formatRating(score) {
   const clamped = Math.max(-1, Math.min(1, Number(score)));
   return {
@@ -219,8 +266,8 @@ function enqueueThrottledRequest(taskFn, { priority = false } = {}) {
 async function postScannerTickers(tickers, intervalSuffix, options = {}) {
   const recommendField = `Recommend.All${intervalSuffix}`;
   const endpoint =
-    String(config.TRADINGVIEW_RATING_ENDPOINT || '').trim() ||
-    'https://scanner.tradingview.com/crypto/scan';
+    String(options?.endpoint || config.TRADINGVIEW_RATING_ENDPOINT || '').trim() ||
+    DEFAULT_CRYPTO_ENDPOINT;
   const timeoutMs = Math.max(
     1000,
     Number(config.TRADINGVIEW_RATING_TIMEOUT_MS || 5000)
@@ -231,53 +278,84 @@ async function postScannerTickers(tickers, intervalSuffix, options = {}) {
   );
 
   return enqueueThrottledRequest(async () => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    const reqHeaders = {
+      'Content-Type': 'application/json',
+      Origin: 'https://www.tradingview.com',
+      Referer: 'https://www.tradingview.com/',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
+    };
+    const reqBody = JSON.stringify({
+      symbols: {
+        tickers,
+        query: { types: [] }
+      },
+      columns: [recommendField],
+      range: [0, Math.max(tickers.length * 2, 100)]
+    });
 
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Origin: 'https://www.tradingview.com',
-          Referer: 'https://www.tradingview.com/',
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36'
-        },
-        body: JSON.stringify({
-          symbols: {
-            tickers,
-            query: { types: [] }
-          },
-          columns: [recommendField],
-          range: [0, Math.max(tickers.length * 2, 100)]
-        }),
-        signal: controller.signal
-      });
-
-      if (response.status === 403 || response.status === 429) {
-        const retryAfterSec = Number(response.headers?.get?.('retry-after'));
-        const retryAfterMs =
-          Number.isFinite(retryAfterSec) && retryAfterSec > 0
-            ? Math.min(backoffMs, Math.round(retryAfterSec * 1000))
-            : null;
-        const effectiveBackoffMs =
-          response.status === 429
-            ? retryAfterMs || Math.min(backoffMs, 60 * 1000)
-            : backoffMs;
-        blockedUntil = Date.now() + effectiveBackoffMs;
-        throw new Error(`HTTP ${response.status}`);
+    const executeFetch = async (targetUrl) => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(targetUrl, {
+          method: 'POST',
+          headers: reqHeaders,
+          body: reqBody,
+          signal: controller.signal
+        });
+        return res;
+      } finally {
+        clearTimeout(timeout);
       }
+    };
 
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+    let response = await executeFetch(endpoint);
+
+    // On Render's shared IP, TradingView occasionally 403/429s /crypto/scan
+    // while /global/scan still responds cleanly. Try /global/scan once in the
+    // same queue slot before tripping the global backoff timer.
+    if (
+      (response.status === 403 || response.status === 429) &&
+      endpoint === DEFAULT_CRYPTO_ENDPOINT
+    ) {
+      const globalEndpoint =
+        String(config.TRADINGVIEW_GLOBAL_ENDPOINT || '').trim() ||
+        DEFAULT_GLOBAL_ENDPOINT;
+      try {
+        const fallbackRes = await executeFetch(globalEndpoint);
+        if (fallbackRes.ok) {
+          response = fallbackRes;
+        }
+      } catch (_) {
+        // Keep original 403/429 response for accurate backoff handling.
       }
-
-      const payload = await response.json();
-      return Array.isArray(payload?.data) ? payload.data : [];
-    } finally {
-      clearTimeout(timeout);
     }
+
+    if (response.status === 403 || response.status === 429) {
+      const retryAfterSec = Number(response.headers?.get?.('retry-after'));
+      const retryAfterMs =
+        Number.isFinite(retryAfterSec) && retryAfterSec > 0
+          ? Math.min(backoffMs, Math.round(retryAfterSec * 1000))
+          : null;
+      const effectiveBackoffMs =
+        response.status === 429
+          ? retryAfterMs || Math.min(backoffMs, 60 * 1000)
+          : backoffMs;
+      blockedUntil = Date.now() + effectiveBackoffMs;
+      lastBlockedReason = `HTTP ${response.status} on ${endpoint}`;
+      console.warn(
+        `[tradingviewRating] Backoff activated for ${Math.round(effectiveBackoffMs / 1000)}s (${lastBlockedReason}).`
+      );
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const payload = await response.json();
+    return Array.isArray(payload?.data) ? payload.data : [];
   }, { priority: options?.priority === true });
 }
 
@@ -369,6 +447,28 @@ async function fetchSingleSymbolRating(cleanSymbol, intervalSuffix) {
       score = extractScoreFromRows(rows, tickers);
     }
 
+    if (score === null && Date.now() >= blockedUntil) {
+      const tradfiTickers = buildTradfiTickerCandidates(cleanSymbol);
+      if (tradfiTickers.length > 0) {
+        try {
+          const tradfiEndpoint =
+            String(config.TRADINGVIEW_TRADFI_ENDPOINT || '').trim() ||
+            DEFAULT_TRADFI_ENDPOINT;
+          const tradfiRows = await postScannerTickers(
+            tradfiTickers,
+            intervalSuffix,
+            { priority: true, endpoint: tradfiEndpoint }
+          );
+          score = extractScoreFromRows(tradfiRows, tradfiTickers);
+        } catch (tradfiError) {
+          console.warn(
+            `[tradingviewRating] TradFi fallback failed for ${cleanSymbol}:`,
+            tradfiError.message
+          );
+        }
+      }
+    }
+
     if (score === null) {
       const stale = getStaleFallbackRating(cleanSymbol, Date.now());
       unavailableCache.set(cleanSymbol, Date.now());
@@ -425,6 +525,12 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
       if (cached) {
         results.set(cleanSymbol, cached);
       }
+    }
+    if (now - lastBackoffLogAt >= 30 * 1000) {
+      lastBackoffLogAt = now;
+      console.warn(
+        `[tradingviewRating] Backoff active (${Math.ceil((blockedUntil - now) / 1000)}s left${lastBlockedReason ? `, ${lastBlockedReason}` : ''}); serving ${results.size}/${uniqueEarly.length} cached rating(s).`
+      );
     }
     return results;
   }
@@ -579,6 +685,8 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
     ];
     const retryMissedSet = new Set(missedSymbols);
 
+    const tradfiCandidatesQueue = [];
+
     if (!skipRetry && retrySymbols.length > 0 && Date.now() >= blockedUntil) {
       await new Promise((resolve) => setTimeout(resolve, 100));
       const retryChunkSize = Math.max(1, Math.min(8, BATCH_CHUNK_SIZE));
@@ -615,13 +723,16 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
                 storeValidRating(sym, rating, fetchedAt);
                 finishSymbol(sym, rating);
               } else {
-                // TradingView responded OK with no score: safe to negative-cache briefly,
-                // while still keeping any recent valid stale score for alert continuity.
-                unavailableCache.set(sym, fetchedAt);
-                finishSymbol(
-                  sym,
-                  getStaleFallbackRating(sym, fetchedAt) || unavailableResult()
-                );
+                const tradfiTickers = buildTradfiTickerCandidates(sym);
+                if (tradfiTickers.length > 0) {
+                  tradfiCandidatesQueue.push({ sym, tradfiTickers });
+                } else {
+                  unavailableCache.set(sym, fetchedAt);
+                  finishSymbol(
+                    sym,
+                    getStaleFallbackRating(sym, fetchedAt) || unavailableResult()
+                  );
+                }
               }
             }
           } catch (error) {
@@ -638,6 +749,68 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
               finishSymbol(
                 sym,
                 getStaleFallbackRating(sym, staleNow) || unavailableResult()
+              );
+            }
+          }
+        })
+      );
+    }
+
+    // Pass 3: TradFi US stock/ETF fallback via /america/scan for Bybit
+    // linear equity/ETF perpetuals (e.g. LRCXUSDT, RAMUSDT, VISTUSDT, XLUUSDT).
+    if (tradfiCandidatesQueue.length > 0 && Date.now() >= blockedUntil) {
+      const tradfiEndpoint =
+        String(config.TRADINGVIEW_TRADFI_ENDPOINT || '').trim() ||
+        DEFAULT_TRADFI_ENDPOINT;
+      const tradfiChunks = makeChunks(tradfiCandidatesQueue, 8);
+
+      await Promise.all(
+        tradfiChunks.map(async (chunk) => {
+          if (Date.now() < blockedUntil) {
+            return;
+          }
+
+          const allTickers = new Set();
+          for (const item of chunk) {
+            for (const ticker of item.tradfiTickers) {
+              allTickers.add(ticker);
+            }
+          }
+
+          try {
+            const rows = await postScannerTickers(
+              [...allTickers],
+              intervalSuffix,
+              { priority, endpoint: tradfiEndpoint }
+            );
+            const fetchedAt = Date.now();
+
+            for (const item of chunk) {
+              const score = extractScoreFromRows(rows, item.tradfiTickers);
+              if (score !== null) {
+                const rating = formatRating(score);
+                storeValidRating(item.sym, rating, fetchedAt);
+                finishSymbol(item.sym, rating);
+              } else {
+                unavailableCache.set(item.sym, fetchedAt);
+                finishSymbol(
+                  item.sym,
+                  getStaleFallbackRating(item.sym, fetchedAt) ||
+                    unavailableResult()
+                );
+              }
+            }
+          } catch (error) {
+            console.warn(
+              `[tradingviewRating] TradFi batch fallback failed:`,
+              error.message
+            );
+            const staleNow = Date.now();
+            for (const item of chunk) {
+              finishSymbol(
+                item.sym,
+                getStaleFallbackRating(item.sym, staleNow) ||
+                  unavailableResult()
               );
             }
           }
