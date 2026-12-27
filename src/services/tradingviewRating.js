@@ -104,7 +104,9 @@ function buildTickerCandidates(cleanSymbol) {
     `GATEIO:${baseSymbol}.P`,
     `GATEIO:${baseSymbol}`,
     `MEXC:${baseSymbol}.P`,
-    `MEXC:${baseSymbol}`
+    `MEXC:${baseSymbol}`,
+    `KUCOIN:${baseSymbol}`,
+    `COINBASE:${baseSymbol}`
   ];
 
   const multiplierMatch = baseSymbol.match(/^(1000000|10000|1000)(.+)$/);
@@ -354,17 +356,25 @@ async function fetchSingleSymbolRating(cleanSymbol, intervalSuffix) {
   const tickers = buildTickerCandidates(cleanSymbol);
 
   try {
-    let rows = await postScannerTickers(tickers, intervalSuffix);
+    let rows = await postScannerTickers(tickers, intervalSuffix, {
+      priority: true
+    });
     let score = extractScoreFromRows(rows, tickers);
 
     if (score === null && Date.now() >= blockedUntil) {
       await new Promise((resolve) => setTimeout(resolve, 150));
-      rows = await postScannerTickers(tickers, intervalSuffix);
+      rows = await postScannerTickers(tickers, intervalSuffix, {
+        priority: true
+      });
       score = extractScoreFromRows(rows, tickers);
     }
 
     if (score === null) {
+      const stale = getStaleFallbackRating(cleanSymbol, Date.now());
       unavailableCache.set(cleanSymbol, Date.now());
+      if (stale) {
+        return stale;
+      }
       console.warn(
         `[tradingviewRating] No Recommend.All data returned for ${tickers.join(', ')}`
       );
@@ -449,7 +459,10 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
     if (!ignoreUnavailableCache) {
       const negCachedAt = unavailableCache.get(cleanSymbol) || 0;
       if (now - negCachedAt < UNAVAILABLE_CACHE_MS) {
-        results.set(cleanSymbol, unavailableResult());
+        results.set(
+          cleanSymbol,
+          getStaleFallbackRating(cleanSymbol, now) || unavailableResult()
+        );
         continue;
       }
     }
@@ -602,9 +615,13 @@ async function getTradingViewRatingsBatch(symbols = [], options = {}) {
                 storeValidRating(sym, rating, fetchedAt);
                 finishSymbol(sym, rating);
               } else {
-                // TradingView responded OK with no score: safe to negative-cache briefly
+                // TradingView responded OK with no score: safe to negative-cache briefly,
+                // while still keeping any recent valid stale score for alert continuity.
                 unavailableCache.set(sym, fetchedAt);
-                finishSymbol(sym, unavailableResult());
+                finishSymbol(
+                  sym,
+                  getStaleFallbackRating(sym, fetchedAt) || unavailableResult()
+                );
               }
             }
           } catch (error) {
@@ -673,7 +690,7 @@ async function getTradingViewRating(symbol) {
 
   const negCachedAt = unavailableCache.get(cleanSymbol) || 0;
   if (now - negCachedAt < UNAVAILABLE_CACHE_MS) {
-    return unavailableResult();
+    return getStaleFallbackRating(cleanSymbol, now) || unavailableResult();
   }
 
   if (now < blockedUntil) {
