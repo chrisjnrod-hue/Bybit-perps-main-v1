@@ -43,10 +43,26 @@ function getAdxTriggerTf() {
   );
 }
 
-async function evaluateOpenInterestSafe(symbol, candles1h = [], currentPrice = 0) {
+const HOUR_MS = 60 * 60 * 1000;
+const OI_OPENING_GRACE_MS = 5 * 60 * 1000;
+
+async function evaluateOpenInterestSafe(
+  symbol,
+  candles1h = [],
+  currentPrice = 0,
+  options = {}
+) {
   const now = Date.now();
+  const currentHourOpenMs = Math.floor(now / HOUR_MS) * HOUR_MS;
+  const forceRefresh = options.forceRefresh === true;
   const cached = oiCacheBySymbol.get(symbol);
-  if (cached && now - cached.timestamp < OI_CACHE_TTL_MS) {
+
+  if (
+    !forceRefresh &&
+    cached &&
+    cached.timestamp >= currentHourOpenMs &&
+    now - cached.timestamp < OI_CACHE_TTL_MS
+  ) {
     return cached.data;
   }
 
@@ -81,9 +97,8 @@ async function evaluateOpenInterestSafe(symbol, candles1h = [], currentPrice = 0
     }
 
     const sorted1h = sortCandlesAsc(candles1h);
-    const nowHourMs = now;
     const closed1h = sorted1h.filter(
-      (c) => getCandleTimestamp(c) + 60 * 60 * 1000 <= nowHourMs
+      (c) => getCandleTimestamp(c) + HOUR_MS <= now
     );
     const prev1hCandle =
       closed1h.length > 0
@@ -92,16 +107,30 @@ async function evaluateOpenInterestSafe(symbol, candles1h = [], currentPrice = 0
           ? sorted1h[sorted1h.length - 2]
           : null;
     const prevClose = Number(prev1hCandle?.close || 0);
+    const prevOpen = Number(prev1hCandle?.open || 0);
     const latestPrice =
       Number(currentPrice || 0) > 0
         ? Number(currentPrice)
         : Number(sorted1h[sorted1h.length - 1]?.close || 0);
 
     const oiChangePct = ((latestOi - prevOi) / prevOi) * 100;
-    const priceChangePct =
+    const livePriceChangePct =
       prevClose > 0 && latestPrice > 0
         ? ((latestPrice - prevClose) / prevClose) * 100
         : null;
+
+    // During the opening 5 minutes of a new 1h candle, livePrice â‰ˆ prevClose (~0%).
+    // If live delta is not yet positive, compare against the previous 1h open so
+    // strong coins aren't falsely rejected right at the top of the hour.
+    const inOpeningGrace = now - currentHourOpenMs < OI_OPENING_GRACE_MS;
+    const usePrevOpenRef =
+      inOpeningGrace &&
+      (livePriceChangePct === null || livePriceChangePct <= 0) &&
+      prevOpen > 0 &&
+      latestPrice > 0;
+    const priceChangePct = usePrevOpenRef
+      ? ((latestPrice - prevOpen) / prevOpen) * 100
+      : livePriceChangePct;
 
     const oiIncreasing = oiChangePct > 0;
     const priceIncreasing = priceChangePct !== null && priceChangePct > 0;
@@ -120,6 +149,7 @@ async function evaluateOpenInterestSafe(symbol, candles1h = [], currentPrice = 0
       oiChangePct: Number(oiChangePct.toFixed(2)),
       priceChangePct:
         priceChangePct !== null ? Number(priceChangePct.toFixed(2)) : null,
+      priceReference: usePrevOpenRef ? 'prev_1h_open' : 'prev_1h_close',
       oiIncreasing,
       priceIncreasing,
       bullish: priceIncreasing && oiIncreasing,
@@ -916,12 +946,19 @@ async function evaluateSignal(
   const adxTriggerTf = getAdxTriggerTf();
   const adxGate = evaluateAdx(candlesByTf[adxGateTf] || [], adxGateTf, {
     period: 14,
-    minAdx: 18
+    minAdx: 18,
+    currentPrice,
+    includeLive: true
   });
   const adxTrigger = evaluateAdx(
     candlesByTf[adxTriggerTf] || [],
     adxTriggerTf,
-    { period: 14, minAdx: 18 }
+    {
+      period: 14,
+      minAdx: 18,
+      currentPrice,
+      includeLive: true
+    }
   );
   const adx = {
     trendGate: adxGate,
@@ -934,7 +971,9 @@ async function evaluateSignal(
     getTvRatingSafe(symbol, dailyCandleTime),
     getMtfState(symbol, 'D'),
     mtf.aligned
-      ? evaluateOpenInterestSafe(symbol, candlesByTf['60'] || [], currentPrice)
+      ? evaluateOpenInterestSafe(symbol, candlesByTf['60'] || [], currentPrice, {
+          forceRefresh: mtf.alignmentFlip === true
+        })
       : Promise.resolve(null)
   ]);
 
