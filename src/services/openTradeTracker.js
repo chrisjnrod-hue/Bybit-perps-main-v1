@@ -847,24 +847,41 @@ async function placeBybitMarketEntry(symbol, plan) {
   };
 }
 
-async function updateBybitTrailingStop(symbol, side, newStopLoss) {
+async function updateBybitTrailingStop(symbol, side, newStopLoss, previousStop = 0) {
   const env = getExecutionEnv();
   const bybitSide = toBybitSide(side);
-  const position = await getLivePosition(symbol, bybitSide);
-
-  if (!position) {
-    return { updated: false, alreadyClosed: true };
-  }
-
   const meta = await getInstrumentMeta(symbol);
   const roundedSl = roundToStep(
     newStopLoss,
     meta.tickSize,
     bybitSide === 'Buy' ? 'floor' : 'ceil'
   );
+  const roundedSlNum = Number(roundedSl);
 
-  if (!roundedSl || !(Number(roundedSl) > 0)) {
-    return { updated: false, alreadyClosed: false };
+  if (!roundedSl || !(roundedSlNum > 0)) {
+    return { updated: false, notModified: false, alreadyClosed: false };
+  }
+
+  const prevStopNum = Number(previousStop || 0);
+  if (prevStopNum > 0) {
+    const isLong = bybitSide === 'Buy';
+    const unchangedOrWorse = isLong
+      ? roundedSlNum <= prevStopNum + 1e-12
+      : roundedSlNum >= prevStopNum - 1e-12;
+    if (unchangedOrWorse) {
+      return {
+        updated: false,
+        notModified: true,
+        alreadyClosed: false,
+        stopLoss: prevStopNum
+      };
+    }
+  }
+
+  const position = await getLivePosition(symbol, bybitSide);
+
+  if (!position) {
+    return { updated: false, notModified: false, alreadyClosed: true };
   }
 
   const res = await bybitPrivateRequest('POST', '/v5/position/trading-stop', {
@@ -877,7 +894,16 @@ async function updateBybitTrailingStop(symbol, side, newStopLoss) {
   });
 
   // 34040 = "not modified"
-  if (res.retCode !== 0 && res.retCode !== 34040) {
+  if (res.retCode === 34040) {
+    return {
+      updated: false,
+      notModified: true,
+      alreadyClosed: false,
+      stopLoss: roundedSlNum
+    };
+  }
+
+  if (res.retCode !== 0) {
     throw new Error(
       `Bybit ${env.network} trading-stop failed (${res.retCode}): ${res.retMsg}`
     );
@@ -885,8 +911,9 @@ async function updateBybitTrailingStop(symbol, side, newStopLoss) {
 
   return {
     updated: true,
+    notModified: false,
     alreadyClosed: false,
-    stopLoss: Number(roundedSl)
+    stopLoss: roundedSlNum
   };
 }
 
@@ -1508,16 +1535,23 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
 
   const nextStop = Number(result.stopLoss || 0);
   const prevStop = Number(trade.stop_loss || 0);
+  const isLong = side !== 'short';
   const stopChanged =
-    result.stopUpdated === true ||
-    (nextStop > 0 && Math.abs(nextStop - prevStop) > 1e-12);
+    nextStop > 0 &&
+    (prevStop <= 0 ||
+      (isLong ? nextStop > prevStop + 1e-12 : nextStop < prevStop - 1e-12));
 
   if (nextStop > 0 && stopChanged) {
     let persistedStop = nextStop;
 
     if (liveOrdersEnabled) {
       try {
-        const stopRes = await updateBybitTrailingStop(symbol, side, nextStop);
+        const stopRes = await updateBybitTrailingStop(
+          symbol,
+          side,
+          nextStop,
+          prevStop
+        );
         if (stopRes.alreadyClosed) {
           const pnlInfo = await resolveClosedTradePnl(
             symbol,
@@ -1546,6 +1580,9 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
             `trade-closed:${symbol}:${trade.id || prevStop}:sl-sync-closed`,
             TRADE_ALERT_DEDUPE_TTL_MS
           );
+          return;
+        }
+        if (stopRes.notModified) {
           return;
         }
         if (!stopRes.updated) {
@@ -1593,6 +1630,15 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
         // Do NOT update DB stop_loss when exchange stop update failed
         return;
       }
+    }
+
+    const actuallyMoved =
+      prevStop <= 0 ||
+      (isLong
+        ? persistedStop > prevStop + 1e-12
+        : persistedStop < prevStop - 1e-12);
+    if (!actuallyMoved) {
+      return;
     }
 
     const tradeToSave = {
