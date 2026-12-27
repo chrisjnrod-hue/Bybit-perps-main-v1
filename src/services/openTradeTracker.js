@@ -27,12 +27,76 @@ const DB_SAVE_MAX_ATTEMPTS = 3;
 const TRADE_ALERT_DEDUPE_TTL_MS = 60 * 1000;
 const TRADE_ERROR_DEDUPE_TTL_MS = 5 * 60 * 1000;
 const TRADE_SKIP_DEDUPE_TTL_MS = 5 * 60 * 1000;
+const AGREEMENT_BLOCK_TTL_MS = 24 * 60 * 60 * 1000;
 
 const instrumentMetaCache = new Map();
 const hedgeModeCache = new Map(); // key: baseUrl -> boolean
 const leverageCache = new Map(); // key: `${baseUrl}:${symbol}` -> confirmed leverage number
 const lastReconcileAtBySymbol = new Map();
+const agreementBlockedBySymbol = new Map(); // key: `${baseUrl}:${symbol}` -> { blockedAt, retCode, retMsg }
 const inFlightEntries = new Set();
+
+function isAgreementRequiredError(res) {
+  const code = Number(res?.retCode);
+  const msg = String(res?.retMsg || '').toLowerCase();
+  return (
+    code === 110126 ||
+    msg.includes('sign the required agreement') ||
+    msg.includes('agreement before trading')
+  );
+}
+
+function isAgreementBlocked(baseUrl, symbol) {
+  const key = `${baseUrl}:${symbol}`;
+  const entry = agreementBlockedBySymbol.get(key);
+  if (!entry) {
+    return false;
+  }
+  if (Date.now() - entry.blockedAt >= AGREEMENT_BLOCK_TTL_MS) {
+    agreementBlockedBySymbol.delete(key);
+    return false;
+  }
+  return true;
+}
+
+async function handleAgreementRequired(symbol, env, res, context = {}) {
+  const key = `${env.baseUrl}:${symbol}`;
+  const existing = agreementBlockedBySymbol.get(key);
+  const alreadyBlocked =
+    Boolean(existing) && Date.now() - existing.blockedAt < AGREEMENT_BLOCK_TTL_MS;
+
+  if (alreadyBlocked) {
+    return;
+  }
+
+  const retCode = res?.retCode ?? 110126;
+  const retMsg = String(
+    res?.retMsg || 'You must sign the required agreement before trading this contract.'
+  );
+  agreementBlockedBySymbol.set(key, {
+    blockedAt: Date.now(),
+    retCode,
+    retMsg
+  });
+
+  const msg = `Bybit ${env.network} entry order failed (${retCode}): ${retMsg} (suppressing retries/alerts for 24h until agreement is signed).`;
+  console.warn(`[openTradeTracker] ${symbol}: ${msg}`);
+  await safeSendTradeAlert(
+    formatTradeErrorAlert({
+      symbol,
+      severity: 'error',
+      stage: context.stage || 'entry_order',
+      side: context.side || null,
+      network: env.network,
+      message: msg,
+      entryPrice: context.entryPrice ?? null,
+      stopLoss: context.stopLoss ?? null,
+      takeProfit: context.takeProfit ?? null
+    }),
+    `trade-err:${symbol}:agreement-required:${env.network}`,
+    AGREEMENT_BLOCK_TTL_MS
+  );
+}
 
 function safeInvalidateEquityCache() {
   if (typeof invalidateAccountEquityCache === 'function') {
@@ -483,6 +547,16 @@ async function ensureLeverage(symbol, leverage) {
       return { confirmed: true, cached: false };
     }
 
+    if (isAgreementRequiredError(res)) {
+      await handleAgreementRequired(
+        symbol,
+        { baseUrl: env.baseUrl, network: res.network || env.network },
+        res,
+        { stage: 'set_leverage' }
+      );
+      return { confirmed: false, cached: false, agreementRequired: true };
+    }
+
     const warnMsg = `${res.retCode} ${res.retMsg}`;
     console.warn(
       `[openTradeTracker] set-leverage warning for ${symbol} (${res.network}): ${warnMsg}`
@@ -544,6 +618,10 @@ async function placeBybitMarketEntry(symbol, plan) {
     return null;
   }
 
+  if (isAgreementBlocked(env.baseUrl, symbol)) {
+    return null;
+  }
+
   const targetLeverage = Math.max(
     1,
     Number(plan.leverage || config.DEFAULT_LEVERAGE || 1)
@@ -551,7 +629,7 @@ async function placeBybitMarketEntry(symbol, plan) {
   const requestedNotional = Number(plan.notionalSizeUsd || 0);
 
   // Parallelize 50-level depth/equity sizing, instrument metadata, and uncached leverage setup
-  const [sizing, meta] = await Promise.all([
+  const [sizing, meta, leverageResult] = await Promise.all([
     evaluateAndSizeTrade(symbol, bybitSide, {
       currentOpenTrades: openCount,
       leverage: targetLeverage,
@@ -560,6 +638,10 @@ async function placeBybitMarketEntry(symbol, plan) {
     getInstrumentMeta(symbol),
     ensureLeverage(symbol, targetLeverage)
   ]);
+
+  if (leverageResult?.agreementRequired || isAgreementBlocked(env.baseUrl, symbol)) {
+    return null;
+  }
 
   if (!sizing.execute) {
     console.warn(
@@ -805,6 +887,17 @@ async function placeBybitMarketEntry(symbol, plan) {
   }
 
   if (res.retCode !== 0) {
+    if (isAgreementRequiredError(res)) {
+      await handleAgreementRequired(symbol, env, res, {
+        stage: 'entry_order',
+        side: plan.side || 'long',
+        entryPrice: referencePrice,
+        stopLoss: roundedSl,
+        takeProfit: tpValid ? roundedTp : null
+      });
+      return null;
+    }
+
     const err = new Error(
       `Bybit ${env.network} entry order failed (${res.retCode}): ${res.retMsg}`
     );
@@ -826,6 +919,7 @@ async function placeBybitMarketEntry(symbol, plan) {
     throw markAlertedError(err);
   }
 
+  agreementBlockedBySymbol.delete(`${env.baseUrl}:${symbol}`);
   safeInvalidateEquityCache();
 
   const fill = await fetchFillDetails(symbol, bybitSide, referencePrice);
