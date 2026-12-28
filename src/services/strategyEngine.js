@@ -264,6 +264,7 @@ const lastDailyDbWriteAtBySymbol = new Map();
 const mtfRefreshCooldownByKey = new Map();
 const dailyRefreshCooldownBySymbol = new Map();
 const lastEvaluatedMtfBucketBySymbol = new Map();
+const unconfirmedClosedCandleByKey = new Map();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -997,15 +998,19 @@ async function ensureFreshMtfCandles(
     const inFreshBucketGrace =
       skipFreshBucketGraceMs > 0 &&
       nowMs - currentBucketOpen < skipFreshBucketGraceMs;
+    const cooldownKey = `${symbol}:${timeframe}`;
+    const unconfirmedClosedOpen =
+      unconfirmedClosedCandleByKey.get(cooldownKey) || 0;
+    const needsClosedRefresh = unconfirmedClosedOpen > 0 && !inFreshBucketGrace;
 
     if (
       missingHistory ||
+      needsClosedRefresh ||
       (latestOpen < currentBucketOpen && !inFreshBucketGrace)
     ) {
-      const cooldownKey = `${symbol}:${timeframe}`;
       const nextAllowedAt = mtfRefreshCooldownByKey.get(cooldownKey) || 0;
 
-      if (missingHistory || nowMs >= nextAllowedAt) {
+      if (missingHistory || needsClosedRefresh || nowMs >= nextAllowedAt) {
         mtfRefreshCooldownByKey.set(
           cooldownKey,
           nowMs + MTF_REFRESH_COOLDOWN_MS
@@ -1013,6 +1018,7 @@ async function ensureFreshMtfCandles(
         staleTimeframes.push({
           timeframe,
           currentBucketOpen,
+          unconfirmedClosedOpen,
           limit: missingHistory ? 120 : 5
         });
       }
@@ -1025,7 +1031,7 @@ async function ensureFreshMtfCandles(
 
   await Promise.all(
     staleTimeframes.map(
-      async ({ timeframe, currentBucketOpen, limit }) => {
+      async ({ timeframe, currentBucketOpen, unconfirmedClosedOpen, limit }) => {
         try {
           const fresh = await fetchKlinesWithRetry(
             symbol,
@@ -1044,6 +1050,19 @@ async function ensureFreshMtfCandles(
               Array.isArray(updated) && updated.length > 0
                 ? Number(updated[updated.length - 1]?.open_time || 0)
                 : 0;
+
+            if (unconfirmedClosedOpen > 0) {
+              const hasConfirmedBar = fresh.some(
+                (bar) => Number(bar?.open_time || 0) === unconfirmedClosedOpen
+              );
+              if (
+                hasConfirmedBar &&
+                (unconfirmedClosedCandleByKey.get(`${symbol}:${timeframe}`) || 0) ===
+                  unconfirmedClosedOpen
+              ) {
+                unconfirmedClosedCandleByKey.delete(`${symbol}:${timeframe}`);
+              }
+            }
 
             if (updatedOpen >= currentBucketOpen) {
               mtfRefreshCooldownByKey.delete(`${symbol}:${timeframe}`);
@@ -2208,6 +2227,8 @@ async function handleKline(msg) {
   try {
     let candlesToSave = candles;
 
+    let savedUnconfirmedClosedOpen = 0;
+
     if (
       !isDailyTf &&
       isActiveRoot &&
@@ -2217,12 +2238,31 @@ async function handleKline(msg) {
       previousSeenEntry.candle.open_time < candles[0].open_time
     ) {
       candlesToSave = [previousSeenEntry.candle, ...candles];
+      savedUnconfirmedClosedOpen = Number(previousSeenEntry.candle.open_time || 0);
     }
 
     if (candlesToSave.length === 1) {
       await saveKline(details.symbol, details.timeframe, candlesToSave[0]);
     } else {
       await saveKlines(details.symbol, details.timeframe, candlesToSave);
+    }
+
+    if (!isDailyTf) {
+      const confirmedEntry = parsedEntries
+        .filter((entry) => entry.confirmed)
+        .sort((a, b) => b.candle.open_time - a.candle.open_time)[0];
+      if (confirmedEntry) {
+        const pendingUnconfirmed =
+          unconfirmedClosedCandleByKey.get(bufferKey) || 0;
+        if (
+          pendingUnconfirmed > 0 &&
+          confirmedEntry.candle.open_time >= pendingUnconfirmed
+        ) {
+          unconfirmedClosedCandleByKey.delete(bufferKey);
+        }
+      } else if (savedUnconfirmedClosedOpen > 0) {
+        unconfirmedClosedCandleByKey.set(bufferKey, savedUnconfirmedClosedOpen);
+      }
     }
 
     if (isDailyTf) {
