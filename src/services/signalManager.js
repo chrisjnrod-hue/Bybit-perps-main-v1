@@ -6,7 +6,7 @@ const { macdSeries, macdHistogram } = require('./macd');
 const { calculateCustomRating } = require('./customRatingEngine');
 const { getTradingViewRating } = require('./tradingviewRating');
 const { evaluateAdx } = require('./adx');
-const { fetchOpenInterestHistory } = require('./bybitRest');
+const { fetchOpenInterestHistory, fetchTicker } = require('./bybitRest');
 const {
   checkLiquidity,
   getAccountEquity,
@@ -67,10 +67,18 @@ async function evaluateOpenInterestSafe(
   }
 
   try {
-    const history =
+    const passedLiveOi = Number(options.liveOpenInterest || 0);
+    const shouldFetchTicker =
+      !(passedLiveOi > 0) && typeof fetchTicker === 'function';
+
+    const [history, liveTicker] = await Promise.all([
       typeof fetchOpenInterestHistory === 'function'
-        ? await fetchOpenInterestHistory(symbol, '1h', 5)
-        : [];
+        ? fetchOpenInterestHistory(symbol, '1h', 5)
+        : Promise.resolve([]),
+      shouldFetchTicker
+        ? fetchTicker(symbol).catch(() => null)
+        : Promise.resolve(null)
+    ]);
 
     if (!Array.isArray(history) || history.length < 2) {
       return {
@@ -83,8 +91,37 @@ async function evaluateOpenInterestSafe(
       };
     }
 
-    const latestOi = Number(history[history.length - 1]?.openInterest || 0);
-    const prevOi = Number(history[history.length - 2]?.openInterest || 0);
+    const latestHist = history[history.length - 1];
+    const prevHist = history[history.length - 2];
+    const latestHistOi = Number(latestHist?.openInterest || 0);
+    const prevHistOi = Number(prevHist?.openInterest || 0);
+    const liveOi =
+      passedLiveOi > 0
+        ? passedLiveOi
+        : Number(liveTicker?.openInterest || 0);
+
+    const inOpeningGrace = now - currentHourOpenMs < OI_OPENING_GRACE_MS;
+    const latestHistIsCurrentHour =
+      Number(latestHist?.timestamp || 0) >= currentHourOpenMs;
+
+    let latestOi = latestHistOi;
+    let prevOi = prevHistOi;
+    let oiReference = 'snapshot_1h';
+
+    if (liveOi > 0 && latestHistOi > 0) {
+      const liveVsLatestPct = ((liveOi - latestHistOi) / latestHistOi) * 100;
+      const usePrevHourOiBaseline =
+        inOpeningGrace && liveVsLatestPct <= 0 && prevHistOi > 0;
+
+      latestOi = liveOi;
+      prevOi = usePrevHourOiBaseline ? prevHistOi : latestHistOi;
+      oiReference = usePrevHourOiBaseline
+        ? 'live_vs_prev_1h'
+        : latestHistIsCurrentHour
+          ? 'live_vs_1h_open'
+          : 'live_vs_prev_snapshot';
+    }
+
     if (!(prevOi > 0) || !Number.isFinite(latestOi)) {
       return {
         available: false,
@@ -119,15 +156,18 @@ async function evaluateOpenInterestSafe(
         ? ((latestPrice - prevClose) / prevClose) * 100
         : null;
 
-    // During the opening 5 minutes of a new 1h candle, livePrice â‰ˆ prevClose (~0%).
-    // If live delta is not yet positive, compare against the previous 1h open so
-    // strong coins aren't falsely rejected right at the top of the hour.
-    const inOpeningGrace = now - currentHourOpenMs < OI_OPENING_GRACE_MS;
+    // Match price window to OI baseline: during opening 5m (or before the new
+    // hourly snapshot arrives), compare against previous 1h open so strong coins
+    // aren't falsely rejected right at the top of the hour.
     const usePrevOpenRef =
-      inOpeningGrace &&
-      (livePriceChangePct === null || livePriceChangePct <= 0) &&
-      prevOpen > 0 &&
-      latestPrice > 0;
+      ((oiReference === 'live_vs_prev_1h' ||
+        oiReference === 'live_vs_prev_snapshot') &&
+        prevOpen > 0 &&
+        latestPrice > 0) ||
+      (inOpeningGrace &&
+        (livePriceChangePct === null || livePriceChangePct <= 0) &&
+        prevOpen > 0 &&
+        latestPrice > 0);
     const priceChangePct = usePrevOpenRef
       ? ((latestPrice - prevOpen) / prevOpen) * 100
       : livePriceChangePct;
@@ -149,6 +189,7 @@ async function evaluateOpenInterestSafe(
       oiChangePct: Number(oiChangePct.toFixed(2)),
       priceChangePct:
         priceChangePct !== null ? Number(priceChangePct.toFixed(2)) : null,
+      oiReference,
       priceReference: usePrevOpenRef ? 'prev_1h_open' : 'prev_1h_close',
       oiIncreasing,
       priceIncreasing,
@@ -972,7 +1013,8 @@ async function evaluateSignal(
     getMtfState(symbol, 'D'),
     mtf.aligned
       ? evaluateOpenInterestSafe(symbol, candlesByTf['60'] || [], currentPrice, {
-          forceRefresh: mtf.alignmentFlip === true
+          forceRefresh: mtf.alignmentFlip === true,
+          liveOpenInterest: ticker?.openInterest
         })
       : Promise.resolve(null)
   ]);
