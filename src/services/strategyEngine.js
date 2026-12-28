@@ -1576,7 +1576,7 @@ async function flushTradeCandidateQueue() {
       await mapWithConcurrency(
         eligibleBatch,
         tradeConcurrency,
-        async ({ signal, market, key }) => {
+        async ({ signal, market, marketData, key }) => {
           try {
             const plan = buildTradePlan(signal, market);
             const savedTrade = await ensureTradeFromSignal(
@@ -1606,6 +1606,38 @@ async function flushTradeCandidateQueue() {
               ...(savedTrade?._network ? { network: savedTrade._network } : {}),
               ...(savedTrade?._orderId ? { orderId: savedTrade._orderId } : {})
             };
+
+            // Always guarantee an MTF Alignment Alert block exists before
+            // printing Recommended Trade so entry delay vs discovery time is visible.
+            if (isAlignmentConfirmationAlertEnabled()) {
+              const alignKey = persistentNotificationKey(
+                ALIGNMENT_PREFIX,
+                signal
+              );
+              if (!(await notificationWasSent(alignKey))) {
+                const alignResult = await sendTelegramBlock(
+                  formatMtfAlignmentAlert(
+                    alertData(
+                      signal,
+                      marketData || {
+                        lastPrice: filledPrice || Number(plan?.price || 0),
+                        volume24hUsd: market?.volume24hUsd,
+                        spreadPct: market?.spreadPct
+                      }
+                    )
+                  ),
+                  alignKey
+                );
+                if (alignResult) {
+                  await markNotificationSent(
+                    alignKey,
+                    signal.symbol,
+                    signal.dailyCandleTime,
+                    signal.reason
+                  );
+                }
+              }
+            }
 
             const result = await sendTelegramBlock(
               formatRecommendationTelegram({
@@ -1948,33 +1980,35 @@ async function evaluateSymbol(
 
       let tradeMarketData = effectiveMarketData;
 
-      if (shouldQueueTrades()) {
+      if (
+        shouldQueueTrades() &&
+        (signal.decision === 'accept' || signal.mtfAligned === true)
+      ) {
+        const freshTradeMarket = await getMarketDataSafe(symbol, {
+          maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
+        });
+
         if (
-          signal.decision === 'accept' ||
-          signal.mtfAligned === true
+          freshTradeMarket &&
+          Number(freshTradeMarket.lastPrice || 0) > 0
         ) {
-          const freshTradeMarket = await getMarketDataSafe(symbol, {
-            maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
-          });
-
-          if (
-            freshTradeMarket &&
-            Number(freshTradeMarket.lastPrice || 0) > 0
-          ) {
-            tradeMarketData = freshTradeMarket;
-          }
+          tradeMarketData = freshTradeMarket;
         }
-
-        const isFreshTrigger =
-          rootDiscovered === true || signal.mtfAlignmentFlip === true;
-        queueTradeCandidate(signal, tradeMarketData, { isFreshTrigger });
       }
 
+      // Send MTF Alignment Alert FIRST so Telegram always shows discovery time
+      // before any Recommended Trade block for the opened position.
       await maybeSendAlignmentAlert(
         signal,
         tradeMarketData,
         rootDiscovered
       );
+
+      if (shouldQueueTrades()) {
+        const isFreshTrigger =
+          rootDiscovered === true || signal.mtfAlignmentFlip === true;
+        queueTradeCandidate(signal, tradeMarketData, { isFreshTrigger });
+      }
     }
 
     return {
@@ -3192,6 +3226,14 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
     return;
   }
 
+  // At round o'clock, prioritize MTF scan + 1D open scan ahead of boundary scan.
+  if (mtf5mScanRunning && slotMs % BYBIT_TF_MS['60'] === 0) {
+    const yieldDeadline = Date.now() + 5000;
+    while (mtf5mScanRunning && Date.now() < yieldDeadline) {
+      await delay(100);
+    }
+  }
+
   boundaryScanRunning = true;
 
   try {
@@ -3231,14 +3273,9 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
 }
 
 async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
-  // Skip when startup isn't ready or when a boundary/daily-open scan is active
-  // to avoid overlapping evaluations and duplicate REST/TradingView traffic.
-  if (
-    !startupReady ||
-    mtf5mScanRunning ||
-    dailyOpenScanRunning ||
-    boundaryScanRunning
-  ) {
+  // Always allow MTF alignment scan to run in parallel with boundary and
+  // daily-open scans (evaluatingSymbols prevents double-evaluating the same symbol).
+  if (!startupReady || mtf5mScanRunning) {
     return;
   }
 
@@ -3247,10 +3284,6 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
     Number(scheduledSlotMs) > 0
       ? Number(scheduledSlotMs)
       : Date.now();
-
-  if (isTimestampOnDailyOpenSlot(slotMs)) {
-    return;
-  }
 
   const currentBucket = getCurrentMtfScanBucket(slotMs);
   const activeEntries = [...activeRoots.entries()].filter(([symbol]) => {
@@ -3283,7 +3316,7 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
       activeEntries,
       concurrency,
       async ([symbol, entry]) => {
-        if (dailyOpenScanRunning || boundaryScanRunning) {
+        if (evaluatingSymbols.has(symbol)) {
           return;
         }
         try {
