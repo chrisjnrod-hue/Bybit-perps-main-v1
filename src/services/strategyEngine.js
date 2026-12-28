@@ -210,7 +210,10 @@ const DEFAULT_SCAN_CONCURRENCY = 16;
 const DEFAULT_DISPATCH_CONCURRENCY = 8;
 const DEFAULT_TRADE_CONCURRENCY = 4;
 const DEFAULT_SEED_CONCURRENCY = 4;
-const SUMMARY_CHUNK_INTERVAL_MS = 200;
+const SUMMARY_CHUNK_INTERVAL_MS = Math.max(
+  400,
+  Number(config.TELEGRAM_SEND_DELAY_MS ?? 250)
+);
 
 const ROOT_DEBUG_SYMBOLS = new Set([
   'TRUSTUSDT',
@@ -999,8 +1002,15 @@ async function ensureFreshMtfCandles(
       skipFreshBucketGraceMs > 0 &&
       nowMs - currentBucketOpen < skipFreshBucketGraceMs;
     const cooldownKey = `${symbol}:${timeframe}`;
-    const unconfirmedClosedOpen =
+    let unconfirmedClosedOpen =
       unconfirmedClosedCandleByKey.get(cooldownKey) || 0;
+    if (
+      unconfirmedClosedOpen > 0 &&
+      currentBucketOpen - unconfirmedClosedOpen > tfMs
+    ) {
+      unconfirmedClosedCandleByKey.delete(cooldownKey);
+      unconfirmedClosedOpen = 0;
+    }
     const needsClosedRefresh = unconfirmedClosedOpen > 0 && !inFreshBucketGrace;
 
     if (
@@ -1010,7 +1020,7 @@ async function ensureFreshMtfCandles(
     ) {
       const nextAllowedAt = mtfRefreshCooldownByKey.get(cooldownKey) || 0;
 
-      if (missingHistory || needsClosedRefresh || nowMs >= nextAllowedAt) {
+      if (missingHistory || nowMs >= nextAllowedAt) {
         mtfRefreshCooldownByKey.set(
           cooldownKey,
           nowMs + MTF_REFRESH_COOLDOWN_MS
@@ -1050,22 +1060,33 @@ async function ensureFreshMtfCandles(
               Array.isArray(updated) && updated.length > 0
                 ? Number(updated[updated.length - 1]?.open_time || 0)
                 : 0;
+            const tfKey = `${symbol}:${timeframe}`;
 
             if (unconfirmedClosedOpen > 0) {
               const hasConfirmedBar = fresh.some(
                 (bar) => Number(bar?.open_time || 0) === unconfirmedClosedOpen
               );
+              const oldestFreshOpen = fresh.reduce((min, bar) => {
+                const t = Number(bar?.open_time || 0);
+                return t > 0 && t < min ? t : min;
+              }, Infinity);
+              const passedBar =
+                Number.isFinite(oldestFreshOpen) &&
+                oldestFreshOpen > unconfirmedClosedOpen;
               if (
-                hasConfirmedBar &&
-                (unconfirmedClosedCandleByKey.get(`${symbol}:${timeframe}`) || 0) ===
+                (hasConfirmedBar || passedBar) &&
+                (unconfirmedClosedCandleByKey.get(tfKey) || 0) ===
                   unconfirmedClosedOpen
               ) {
-                unconfirmedClosedCandleByKey.delete(`${symbol}:${timeframe}`);
+                unconfirmedClosedCandleByKey.delete(tfKey);
               }
             }
 
-            if (updatedOpen >= currentBucketOpen) {
-              mtfRefreshCooldownByKey.delete(`${symbol}:${timeframe}`);
+            if (
+              updatedOpen >= currentBucketOpen &&
+              !unconfirmedClosedCandleByKey.has(tfKey)
+            ) {
+              mtfRefreshCooldownByKey.delete(tfKey);
             }
           }
         } catch (error) {
@@ -2579,7 +2600,7 @@ async function sendSummaryChunksSequential(chunks, batchKey) {
     const dedupeKey = `${batchKey}:chunk:${index}`;
     let delivered = false;
 
-    for (let attempt = 1; attempt <= 3; attempt += 1) {
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
       try {
         const sent = await sendTelegramBlock(chunk, dedupeKey);
 
@@ -2589,13 +2610,13 @@ async function sendSummaryChunksSequential(chunks, batchKey) {
         }
       } catch (error) {
         console.error(
-          `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} failed (attempt ${attempt}/3):`,
+          `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} failed (attempt ${attempt}/5):`,
           error.message
         );
       }
 
-      if (attempt < 3) {
-        await delay(250 * attempt);
+      if (attempt < 5) {
+        await delay(500 * attempt);
       }
     }
 
@@ -3096,16 +3117,14 @@ async function sendSummaryWithTvAndDispatch(
         root?.symbol &&
         !summarySymbols.has(String(root.symbol).trim().toUpperCase())
     );
-    await Promise.all([
-      sendRootSummary(enrichedSummary, scanType, {
-        scanStartedAt,
-        alreadyFilteredUnseen: scanType !== 'startup'
-      }),
-      dispatchRoots(roots, {
-        skipPrewarm: true,
-        tvRatingsBySymbol
-      })
-    ]);
+    await sendRootSummary(enrichedSummary, scanType, {
+      scanStartedAt,
+      alreadyFilteredUnseen: scanType !== 'startup'
+    });
+    await dispatchRoots(roots, {
+      skipPrewarm: true,
+      tvRatingsBySymbol
+    });
     if (extraRoots.length > 0) {
       void prewarmTradingViewRatings(extraRoots, {
         timeoutMs: TV_PREWARM_WAIT_MS,
@@ -3113,30 +3132,61 @@ async function sendSummaryWithTvAndDispatch(
       });
     }
   } else {
-    await Promise.all([
-      sendRootSummary([], scanType, {
-        scanStartedAt,
-        alreadyFilteredUnseen: scanType !== 'startup'
-      }),
-      prewarmTradingViewRatings(roots, {
-        timeoutMs: TV_PREWARM_WAIT_MS,
-        retryMissing: false
-      }).then((map) =>
-        dispatchRoots(roots, {
-          skipPrewarm: true,
-          tvRatingsBySymbol: map
-        })
-      )
-    ]);
+    await sendRootSummary([], scanType, {
+      scanStartedAt,
+      alreadyFilteredUnseen: scanType !== 'startup'
+    });
+    const map = await prewarmTradingViewRatings(roots, {
+      timeoutMs: TV_PREWARM_WAIT_MS,
+      retryMissing: false
+    });
+    await dispatchRoots(roots, {
+      skipPrewarm: true,
+      tvRatingsBySymbol: map
+    });
   }
 }
 
 async function runInitialScan(symbolList) {
   return runExclusiveBatchScan(async () => {
     const scanStartedAt = Date.now();
-    const roots = await collectCurrentRoots(symbolList, {
-      requireCurrentDayCandle: true
+    const staleDailySymbols = new Set();
+    let roots = await collectCurrentRoots(symbolList, {
+      requireCurrentDayCandle: true,
+      onStaleDaily: (symbol) => staleDailySymbols.add(symbol)
     });
+
+    if (staleDailySymbols.size > 0) {
+      console.warn(
+        `[strategyEngine] Startup scan retrying ${staleDailySymbols.size} symbol(s) awaiting/missing current 1D candle.`
+      );
+      await delay(DAILY_OPEN_RETRY_DELAY_MS);
+      for (const sym of staleDailySymbols) {
+        dailyRefreshCooldownBySymbol.delete(sym);
+      }
+
+      const stillStaleSymbols = new Set();
+      const retryRoots = await collectCurrentRoots([...staleDailySymbols], {
+        requireCurrentDayCandle: true,
+        onStaleDaily: (symbol) => stillStaleSymbols.add(symbol)
+      });
+
+      if (retryRoots.length > 0) {
+        const mergedBySymbol = new Map(
+          roots.map((item) => [item.symbol, item])
+        );
+        for (const item of retryRoots) {
+          mergedBySymbol.set(item.symbol, item);
+        }
+        roots = [...mergedBySymbol.values()];
+      }
+
+      if (stillStaleSymbols.size > 0) {
+        console.warn(
+          `[strategyEngine] Startup retry finished with ${stillStaleSymbols.size} symbol(s) still missing current 1D candle.`
+        );
+      }
+    }
 
     const summary = currentCriteriaRoots(roots);
 
