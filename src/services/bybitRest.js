@@ -25,9 +25,17 @@ const clients = REST_BASE_URLS.map((url) =>
 let activeClientIndex = 0;
 
 const rateLimiter = {
-  lastCallAt: 0,
-  intervalMs: Math.max(50, Number(config.BYBIT_FETCH_RATE_LIMIT_MS || 250))
+  nextAt: 0,
+  cooldownUntil: 0,
+  rateLimitedAt: 0,
+  intervalMs: Math.max(50, Number(config.BYBIT_FETCH_RATE_LIMIT_MS || 250)),
+  priorityQueue: [],
+  normalQueue: [],
+  draining: false,
+  timer: null
 };
+const RATE_LIMIT_RET_CODES = new Set([10006, 10018]);
+const ADAPTIVE_THROTTLE_WINDOW_MS = 60 * 1000;
 
 function buildSymbolFilterRegex() {
   const pattern = String(config.SYMBOL_FILTER || '^[A-Z0-9]+USDT(\\.P)?$').trim();
@@ -43,16 +51,83 @@ function buildSymbolFilterRegex() {
 
 const SYMBOL_FILTER_REGEX = buildSymbolFilterRegex();
 
-async function waitForRateLimit() {
+function getEffectiveSpacingMs() {
   const now = Date.now();
-  const elapsed = now - rateLimiter.lastCallAt;
-  const wait = Math.max(0, rateLimiter.intervalMs - elapsed);
-
-  if (wait > 0) {
-    await new Promise((resolve) => setTimeout(resolve, wait));
+  if (
+    rateLimiter.rateLimitedAt > 0 &&
+    now - rateLimiter.rateLimitedAt < ADAPTIVE_THROTTLE_WINDOW_MS
+  ) {
+    return rateLimiter.intervalMs;
   }
+  // Keep public market scans smooth without bursting concurrently on the same ms.
+  return Math.min(rateLimiter.intervalMs, 50);
+}
 
-  rateLimiter.lastCallAt = Date.now();
+function recordRateLimitBackoff(retryAfterHeader, attempt = 1) {
+  const now = Date.now();
+  rateLimiter.rateLimitedAt = now;
+  const retryAfterSec = Number(retryAfterHeader);
+  const backoffMs =
+    Number.isFinite(retryAfterSec) && retryAfterSec > 0
+      ? Math.min(10000, Math.ceil(retryAfterSec * 1000))
+      : Math.min(5000, 1000 * attempt);
+  rateLimiter.cooldownUntil = Math.max(rateLimiter.cooldownUntil, now + backoffMs);
+  rateLimiter.nextAt = Math.max(rateLimiter.nextAt, rateLimiter.cooldownUntil);
+  return backoffMs;
+}
+
+function drainRateLimitQueue() {
+  if (rateLimiter.draining) {
+    return;
+  }
+  rateLimiter.draining = true;
+
+  try {
+    while (
+      rateLimiter.priorityQueue.length > 0 ||
+      rateLimiter.normalQueue.length > 0
+    ) {
+      const now = Date.now();
+      const earliest = Math.max(now, rateLimiter.cooldownUntil, rateLimiter.nextAt);
+      const wait = earliest - now;
+
+      if (wait > 0) {
+        if (!rateLimiter.timer) {
+          rateLimiter.timer = setTimeout(() => {
+            rateLimiter.timer = null;
+            drainRateLimitQueue();
+          }, wait);
+          rateLimiter.timer.unref?.();
+        }
+        return;
+      }
+
+      const spacing = getEffectiveSpacingMs();
+      rateLimiter.nextAt = now + spacing;
+
+      const next =
+        rateLimiter.priorityQueue.length > 0
+          ? rateLimiter.priorityQueue.shift()
+          : rateLimiter.normalQueue.shift();
+
+      if (next) {
+        next.resolve();
+      }
+    }
+  } finally {
+    rateLimiter.draining = false;
+  }
+}
+
+function waitForRateLimit(priority = false) {
+  return new Promise((resolve) => {
+    if (priority) {
+      rateLimiter.priorityQueue.push({ resolve });
+    } else {
+      rateLimiter.normalQueue.push({ resolve });
+    }
+    drainRateLimitQueue();
+  });
 }
 
 function formatBybitError(err) {
@@ -75,69 +150,118 @@ function formatBybitError(err) {
   };
 }
 
-function shouldFailoverError(err) {
+function isRateLimitError(err) {
+  const status = err?.response?.status;
+  const retCode = Number(err?.response?.data?.retCode || 0);
+  return status === 429 || RATE_LIMIT_RET_CODES.has(retCode);
+}
+
+function isTransientError(err) {
+  if (isRateLimitError(err)) return true;
   const status = err?.response?.status;
   if (!status) return true; // network/timeout error
-  return status === 429 || status >= 500;
+  return status >= 500;
+}
+
+function shouldFailoverError(err) {
+  return isTransientError(err);
 }
 
 async function safeBybitRequest(fn, context = 'request', options = {}) {
-  const { swallowHttpErrors = false } = options;
+  const {
+    swallowHttpErrors = false,
+    maxRetries = 2,
+    priority = false
+  } = options;
   let lastError = null;
+  const totalAttempts = Math.max(1, maxRetries + 1);
 
-  for (let offset = 0; offset < clients.length; offset += 1) {
-    const idx = (activeClientIndex + offset) % clients.length;
-    const activeClient = clients[idx];
+  for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
+    for (let offset = 0; offset < clients.length; offset += 1) {
+      const idx = (activeClientIndex + offset) % clients.length;
+      const activeClient = clients[idx];
 
-    try {
-      await waitForRateLimit();
-      const result = await fn(activeClient);
-      if (idx !== activeClientIndex) {
-        activeClientIndex = idx;
-      }
-      return result;
-    } catch (err) {
-      lastError = err;
-      const canRetryNextBase =
-        offset < clients.length - 1 && shouldFailoverError(err);
+      try {
+        await waitForRateLimit(priority === true);
+        const result = await fn(activeClient);
+        const bodyRetCode = Number(result?.data?.retCode || 0);
 
-      if (canRetryNextBase) {
-        console.warn(
-          `[Bybit ${context}] Failing over from ${REST_BASE_URLS[idx]} to next BYBIT_REST_BASES endpoint (${err?.message || 'error'})`
-        );
-        continue;
-      }
+        if (RATE_LIMIT_RET_CODES.has(bodyRetCode)) {
+          const rateErr = new Error(
+            result?.data?.retMsg || `Bybit rate limit retCode=${bodyRetCode}`
+          );
+          rateErr.response = {
+            status: 429,
+            statusText: 'Rate Limited',
+            headers: result?.headers || {},
+            data: result?.data
+          };
+          rateErr.config = result?.config;
+          throw rateErr;
+        }
 
-      const info = formatBybitError(err);
-      console.error('=== BYBIT FAILURE ===');
-      console.error('context:', context);
-      console.error('method:', info.method);
-      console.error('url:', info.url);
-      console.error('params:', JSON.stringify(info.params, null, 2));
-      console.error('status:', info.status);
-      console.error('statusText:', info.statusText);
-      console.error('retCode:', info.retCode);
-      console.error('retMsg:', info.retMsg);
-      console.error('rawData:', JSON.stringify(info.rawData, null, 2));
-      console.error('axios message:', info.message);
-      console.error('stack:', err?.stack);
-      console.error('====================');
+        if (idx !== activeClientIndex) {
+          activeClientIndex = idx;
+        }
+        return result;
+      } catch (err) {
+        lastError = err;
 
-      const status = err?.response?.status;
+        if (isRateLimitError(err)) {
+          recordRateLimitBackoff(err?.response?.headers?.['retry-after'], attempt);
+        }
 
-      if ([400, 402, 403, 404, 429].includes(status)) {
-        console.error(
-          `[Bybit ${context}] HTTP ${status}: ${info.retMsg || info.message}`
-        );
+        const canRetryNextBase =
+          offset < clients.length - 1 && shouldFailoverError(err);
 
-        if (swallowHttpErrors) {
-          return null;
+        if (canRetryNextBase) {
+          console.warn(
+            `[Bybit ${context}] Failing over from ${REST_BASE_URLS[idx]} to next BYBIT_REST_BASES endpoint (${err?.message || 'error'})`
+          );
+          continue;
+        }
+
+        if (attempt < totalAttempts && isTransientError(err)) {
+          const backoffMs = isRateLimitError(err)
+            ? 0 // cooldownUntil already set by recordRateLimitBackoff
+            : Math.min(2000, 300 * attempt);
+          if (backoffMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, backoffMs));
+          }
+          break;
+        }
+
+        const info = formatBybitError(err);
+        console.error('=== BYBIT FAILURE ===');
+        console.error('context:', context);
+        console.error('method:', info.method);
+        console.error('url:', info.url);
+        console.error('params:', JSON.stringify(info.params, null, 2));
+        console.error('status:', info.status);
+        console.error('statusText:', info.statusText);
+        console.error('retCode:', info.retCode);
+        console.error('retMsg:', info.retMsg);
+        console.error('rawData:', JSON.stringify(info.rawData, null, 2));
+        console.error('axios message:', info.message);
+        console.error('stack:', err?.stack);
+        console.error('====================');
+
+        const status = err?.response?.status;
+
+        if ([400, 402, 403, 404, 429].includes(status)) {
+          console.error(
+            `[Bybit ${context}] HTTP ${status}: ${info.retMsg || info.message}`
+          );
+
+          if (swallowHttpErrors) {
+            return null;
+          }
+
+          throw err;
         }
 
         throw err;
       }
-
-      throw err;
     }
   }
 
@@ -223,7 +347,7 @@ async function fetchAllSymbols() {
   return [...dedup.values()].sort((a, b) => a.symbol.localeCompare(b.symbol));
 }
 
-async function fetchKlines(symbol, interval = 'D', limit = 200) {
+async function fetchKlines(symbol, interval = 'D', limit = 200, options = {}) {
   const cleanSymbol = String(symbol || '').toUpperCase().trim();
   const cleanInterval = String(interval || 'D').trim();
   const enforcedLimit = Math.min(200, Math.max(1, Number(limit) || 200));
@@ -240,7 +364,7 @@ async function fetchKlines(symbol, interval = 'D', limit = 200) {
           }
         }),
       `fetchKlines:${cleanSymbol}:${cleanInterval}`,
-      { swallowHttpErrors: false }
+      { swallowHttpErrors: false, priority: options?.priority === true }
     );
 
     if (!res) return [];
@@ -280,7 +404,7 @@ async function fetchKlines(symbol, interval = 'D', limit = 200) {
   }
 }
 
-async function fetchTicker(symbol) {
+async function fetchTicker(symbol, options = {}) {
   const res = await safeBybitRequest(
     (httpClient) =>
       httpClient.get('/v5/market/tickers', {
@@ -289,7 +413,8 @@ async function fetchTicker(symbol) {
           symbol: String(symbol).toUpperCase().trim()
         }
       }),
-    `fetchTicker:${symbol}`
+    `fetchTicker:${symbol}`,
+    { priority: options?.priority === true }
   );
 
   if (!res) return null;
@@ -344,7 +469,8 @@ async function fetchFundingRate(symbol) {
 async function fetchOpenInterestHistory(
   symbol,
   intervalTime = '1h',
-  limit = 5
+  limit = 5,
+  options = {}
 ) {
   const cleanSymbol = String(symbol || '').toUpperCase().trim();
   const cleanInterval = String(intervalTime || '1h').trim();
@@ -362,7 +488,7 @@ async function fetchOpenInterestHistory(
           }
         }),
       `fetchOpenInterest:${cleanSymbol}:${cleanInterval}`,
-      { swallowHttpErrors: true }
+      { swallowHttpErrors: true, priority: options?.priority === true }
     );
 
     if (!res) return [];
