@@ -1072,29 +1072,45 @@ async function resolveClosedTradePnl(
     const openedRaw = trade?.opened_at || trade?.created_at || null;
     const openedAtMs = openedRaw ? new Date(openedRaw).getTime() : 0;
 
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const retryDelaysMs = [500, 1000, 1500];
+
+    for (let attempt = 1; attempt <= retryDelaysMs.length; attempt += 1) {
+      await delay(retryDelaysMs[attempt - 1]);
+
       try {
         const res = await bybitPrivateRequest("GET", "/v5/position/closed-pnl", {
           category: "linear",
           symbol,
-          limit: 5
+          limit: 10
         });
 
         if (res.retCode === 0) {
           const rows = Array.isArray(res.result?.list) ? res.result.list : [];
-          const match = rows.find((row) => {
-            if (String(row?.symbol || "").toUpperCase() !== String(symbol).toUpperCase()) {
-              return false;
-            }
-            const sideOk = !row.side || row.side === expectedCloseSide;
-            const rowTime = Number(row.updatedTime || row.createdTime || 0);
-            const timeOk =
-              !Number.isFinite(openedAtMs) ||
-              openedAtMs <= 0 ||
-              rowTime <= 0 ||
-              rowTime >= openedAtMs - 60000;
-            return sideOk && timeOk;
-          });
+          const candidates = rows
+            .filter((row) => {
+              if (String(row?.symbol || "").toUpperCase() !== String(symbol).toUpperCase()) {
+                return false;
+              }
+              const sideOk = !row.side || row.side === expectedCloseSide;
+              const rowTime = Number(row.updatedTime || row.createdTime || 0);
+              const timeOk =
+                !Number.isFinite(openedAtMs) ||
+                openedAtMs <= 0 ||
+                (rowTime > 0 && rowTime >= openedAtMs - 2000);
+              const rowEntry = Number(row.avgEntryPrice || 0);
+              const entryOk =
+                !(entryFallback > 0) ||
+                !(rowEntry > 0) ||
+                Math.abs(rowEntry - entryFallback) / entryFallback <= 0.05;
+              return sideOk && timeOk && entryOk;
+            })
+            .sort(
+              (a, b) =>
+                Number(b.updatedTime || b.createdTime || 0) -
+                Number(a.updatedTime || a.createdTime || 0)
+            );
+
+          const match = candidates[0] || null;
 
           if (match) {
             const avgEntry = Number(match.avgEntryPrice || entryFallback || 0);
@@ -1122,15 +1138,11 @@ async function resolveClosedTradePnl(
           }
         }
       } catch (error) {
-        if (attempt === 2) {
+        if (attempt === retryDelaysMs.length) {
           console.warn(
             `[openTradeTracker] Could not fetch closed PnL for ${symbol}: ${error.message}`
           );
         }
-      }
-
-      if (attempt < 2) {
-        await delay(500);
       }
     }
   }
