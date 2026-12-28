@@ -43,6 +43,20 @@ function getAdxTriggerTf() {
   );
 }
 
+function isRequireFreshFlipForFirstEntry() {
+  const raw =
+    config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY !== undefined
+      ? config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY
+      : process.env.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return true;
+  }
+  if (typeof raw === 'boolean') return raw;
+  return !['0', 'false', 'no', 'off'].includes(
+    String(raw).trim().toLowerCase()
+  );
+}
+
 const HOUR_MS = 60 * 60 * 1000;
 const OI_OPENING_GRACE_MS = 5 * 60 * 1000;
 
@@ -73,10 +87,14 @@ async function evaluateOpenInterestSafe(
 
     const [history, liveTicker] = await Promise.all([
       typeof fetchOpenInterestHistory === 'function'
-        ? fetchOpenInterestHistory(symbol, '1h', 5)
+        ? fetchOpenInterestHistory(symbol, '1h', 5, {
+            priority: options.priority === true
+          })
         : Promise.resolve([]),
       shouldFetchTicker
-        ? fetchTicker(symbol).catch(() => null)
+        ? fetchTicker(symbol, { priority: options.priority === true }).catch(
+            () => null
+          )
         : Promise.resolve(null)
     ]);
 
@@ -890,7 +908,14 @@ async function evaluateSignal(
     !detectedRoot &&
     !monitoringSameDailyRoot
   ) {
-    lastMtfSnapshots.delete(symbol);
+    const existingSnapshot = lastMtfSnapshots.get(symbol);
+    if (
+      existingSnapshot &&
+      Number(existingSnapshot.dailyCandleTime || 0) !==
+        Number(dailyCandleTime || 0)
+    ) {
+      lastMtfSnapshots.delete(symbol);
+    }
     return null;
   }
 
@@ -1014,7 +1039,8 @@ async function evaluateSignal(
     mtf.aligned
       ? evaluateOpenInterestSafe(symbol, candlesByTf['60'] || [], currentPrice, {
           forceRefresh: mtf.alignmentFlip === true,
-          liveOpenInterest: ticker?.openInterest
+          liveOpenInterest: ticker?.openInterest,
+          priority: true
         })
       : Promise.resolve(null)
   ]);
@@ -1035,6 +1061,10 @@ async function evaluateSignal(
 
   const latestFlippedTf = mtf.latestFlippedBullishTimeframe || null;
   const latestFlipTime = mtf.latestFlipCandleTime || null;
+  const latestFlipOpenPrice =
+    Number(mtf.latestFlipOpenPrice) > 0
+      ? Number(mtf.latestFlipOpenPrice)
+      : null;
 
   const maxTradeOpensPerRootSession = getMaxConsecutiveRootSignals1d();
   const rawSessionCount = Number(options.sessionTradeOpenCount);
@@ -1049,7 +1079,8 @@ async function evaluateSignal(
   const sessionTradeCapReached =
     maxTradeOpensPerRootSession > 0 &&
     sessionTradeOpenCount >= maxTradeOpensPerRootSession;
-  const requiresNewMtfFlip = sessionTradeOpenCount > 0;
+  const requiresNewMtfFlip =
+    isRequireFreshFlipForFirstEntry() || sessionTradeOpenCount > 0;
   const blockedAwaitingNewFlip =
     !sessionTradeCapReached && requiresNewMtfFlip && !isNewStrictMtfFlip;
   const tradeBlockReason = sessionTradeCapReached
@@ -1127,9 +1158,11 @@ async function evaluateSignal(
     mtfFlippedBullish: mtf.flippedBullish,
     mtfCompletingFlips: mtf.completingFlips,
     mtfFlipCandleTimes: mtf.flipCandleTimes,
+    mtfFlipCandleOpenPrices: mtf.flipCandleOpenPrices || {},
     latestFlippedBullishTimeframe: latestFlippedTf,
     mtfLatestFlippedBullish: latestFlippedTf,
     mtfLatestFlipCandleTime: latestFlipTime,
+    mtfLatestFlipOpenPrice: latestFlipOpenPrice,
 
     status: decision === 'accept' ? 'new' : 'monitor',
     price: currentPrice,
