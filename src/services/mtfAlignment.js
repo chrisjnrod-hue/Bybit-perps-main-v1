@@ -91,7 +91,12 @@ function findMostRecentBullishFlip(candles, currentHistogram, previousHistogram)
     currentHistogram !== null &&
     currentHistogram > 0
   ) {
-    return getLastCandleTime(candles);
+    const last = getLastCandle(candles);
+    const open = Number(last?.open ?? 0);
+    return {
+      candleTime: getCandleTimestamp(last),
+      openPrice: Number.isFinite(open) && open > 0 ? open : null
+    };
   }
 
   // Otherwise scan closed candles backward for the most recent negative->positive flip
@@ -109,7 +114,12 @@ function findMostRecentBullishFlip(candles, currentHistogram, previousHistogram)
       prev <= 0 &&
       curr > 0
     ) {
-      return getCandleTimestamp(closedCandles[i]);
+      const candle = closedCandles[i];
+      const open = Number(candle?.open ?? 0);
+      return {
+        candleTime: getCandleTimestamp(candle),
+        openPrice: Number.isFinite(open) && open > 0 ? open : null
+      };
     }
   }
 
@@ -144,9 +154,11 @@ function evaluateMtfAlignment(
   const histogramValues = {};
   const previousHistogramValues = {};
   const candleTimes = {};
+  const openPrices = {};
   const strictFlipByTf = {};
   const flippedBullish = [];
   const flipCandleTimes = {};
+  const flipCandleOpenPrices = {};
 
   const seenFlipKeys = new Set(
     Array.isArray(previousSnapshot?.emittedFlipKeys)
@@ -182,6 +194,7 @@ function evaluateMtfAlignment(
     histogramValues[timeframe] = currentHistogram;
     previousHistogramValues[timeframe] = previousHistogram;
     candleTimes[timeframe] = lastCandleTime;
+    openPrices[timeframe] = activeOpenPrice;
 
     // Strict flip rule: prior closed candle had negative MACD histogram (< 0),
     // and current candle at open price flipped positive (> 0).
@@ -199,6 +212,7 @@ function evaluateMtfAlignment(
     if (strictCandleFlip) {
       flippedBullish.push(timeframe);
       flipCandleTimes[timeframe] = lastCandleTime;
+      flipCandleOpenPrices[timeframe] = activeOpenPrice;
     }
   }
 
@@ -236,6 +250,7 @@ function evaluateMtfAlignment(
         .map((tf) => ({
           timeframe: tf,
           candleTime: flipCandleTimes[tf],
+          openPrice: flipCandleOpenPrices[tf] ?? null,
           strictCandleFlip: true,
           flipKey: `${tf}:${flipCandleTimes[tf]}`
         }))
@@ -266,6 +281,7 @@ function evaluateMtfAlignment(
             .map((tf) => ({
               timeframe: tf,
               candleTime: candleTimes[tf],
+              openPrice: openPrices[tf] ?? null,
               strictCandleFlip: strictFlipByTf[tf],
               flipKey: `${tf}:${candleTimes[tf]}`
             })),
@@ -304,6 +320,7 @@ function evaluateMtfAlignment(
         flippedBullish.map((tf) => ({
           timeframe: tf,
           candleTime: flipCandleTimes[tf],
+          openPrice: flipCandleOpenPrices[tf] ?? null,
           flipKey: `${tf}:${flipCandleTimes[tf]}`
         })),
         tfArrivalSeq
@@ -315,16 +332,17 @@ function evaluateMtfAlignment(
       } else {
         const historicalCandidates = sortFlipCandidates(
           REQUIRED_MTF_TFS.map((tf) => {
-            const flipTime = findMostRecentBullishFlip(
+            const flipInfo = findMostRecentBullishFlip(
               sortedCandlesByTf[tf],
               histogramValues[tf],
               previousHistogramValues[tf]
             );
-            return flipTime
+            return flipInfo?.candleTime
               ? {
                   timeframe: tf,
-                  candleTime: flipTime,
-                  flipKey: `${tf}:${flipTime}`
+                  candleTime: flipInfo.candleTime,
+                  openPrice: flipInfo.openPrice ?? null,
+                  flipKey: `${tf}:${flipInfo.candleTime}`
                 }
               : null;
           }).filter(Boolean),
@@ -366,10 +384,13 @@ function evaluateMtfAlignment(
     flippedBullish,
     completingFlips,
     flipCandleTimes,
+    flipCandleOpenPrices,
     latestFlippedBullishTimeframe:
       latestFlippedBullish?.timeframe || null,
     latestFlipCandleTime:
       latestFlippedBullish?.candleTime || null,
+    latestFlipOpenPrice:
+      latestFlippedBullish?.openPrice ?? null,
     emittedFlipKeys: [...nextEmittedFlipKeys],
     bullish: bullishCount,
     negative: negativeCount,
