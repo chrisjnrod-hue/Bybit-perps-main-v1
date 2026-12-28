@@ -190,6 +190,17 @@ const LIVE_MTF_FRESH_GRACE_MS = Math.max(
   0,
   Number(config.LIVE_MTF_FRESH_GRACE_MS ?? 1200)
 );
+const UNCONFIRMED_CANDLE_GRACE_MS = Math.max(
+  0,
+  Number(config.UNCONFIRMED_CANDLE_GRACE_MS ?? 1500)
+);
+function isRequireFreshFlipForFirstEntry() {
+  return readBoolEnv(
+    config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY ??
+      process.env.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY,
+    true
+  );
+}
 const TV_PREWARM_WAIT_MS = Math.max(
   500,
   Number(config.TV_PREWARM_WAIT_MS ?? 4000)
@@ -268,6 +279,7 @@ const mtfRefreshCooldownByKey = new Map();
 const dailyRefreshCooldownBySymbol = new Map();
 const lastEvaluatedMtfBucketBySymbol = new Map();
 const unconfirmedClosedCandleByKey = new Map();
+const unconfirmedClosedSeenAtByKey = new Map();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -864,13 +876,13 @@ async function fetchKlinesWithRetry(
   timeframe,
   limit,
   maxAttempts = 3,
-  { requireNonEmpty = false } = {}
+  { requireNonEmpty = false, priority = false } = {}
 ) {
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      const candles = await fetchKlines(symbol, timeframe, limit);
+      const candles = await fetchKlines(symbol, timeframe, limit, { priority });
       const list = Array.isArray(candles) ? candles : [];
 
       if (requireNonEmpty && list.length === 0 && attempt < maxAttempts) {
@@ -978,7 +990,7 @@ async function ensureFreshDailyCandles(
 async function ensureFreshMtfCandles(
   symbol,
   mtfCandles,
-  { skipFreshBucketGraceMs = 0, maxAttempts = 1 } = {}
+  { skipFreshBucketGraceMs = 0, maxAttempts = 1, priority = false } = {}
 ) {
   const nowMs = Date.now();
   const refreshed = { ...mtfCandles };
@@ -1009,9 +1021,17 @@ async function ensureFreshMtfCandles(
       currentBucketOpen - unconfirmedClosedOpen > tfMs
     ) {
       unconfirmedClosedCandleByKey.delete(cooldownKey);
+      unconfirmedClosedSeenAtByKey.delete(cooldownKey);
       unconfirmedClosedOpen = 0;
     }
-    const needsClosedRefresh = unconfirmedClosedOpen > 0 && !inFreshBucketGrace;
+    const unconfirmedSeenAt =
+      unconfirmedClosedSeenAtByKey.get(cooldownKey) || 0;
+    const pastUnconfirmedGrace =
+      UNCONFIRMED_CANDLE_GRACE_MS <= 0 ||
+      unconfirmedSeenAt <= 0 ||
+      nowMs - unconfirmedSeenAt >= UNCONFIRMED_CANDLE_GRACE_MS;
+    const needsClosedRefresh =
+      unconfirmedClosedOpen > 0 && !inFreshBucketGrace && pastUnconfirmedGrace;
 
     if (
       missingHistory ||
@@ -1048,7 +1068,7 @@ async function ensureFreshMtfCandles(
             timeframe,
             limit,
             maxAttempts,
-            { requireNonEmpty: maxAttempts > 1 }
+            { requireNonEmpty: maxAttempts > 1, priority }
           );
 
           if (Array.isArray(fresh) && fresh.length > 0) {
@@ -1079,6 +1099,7 @@ async function ensureFreshMtfCandles(
                   unconfirmedClosedOpen
               ) {
                 unconfirmedClosedCandleByKey.delete(tfKey);
+                unconfirmedClosedSeenAtByKey.delete(tfKey);
               }
             }
 
@@ -1472,7 +1493,10 @@ async function flushTradeCandidateQueue() {
           continue;
         }
 
-        if (alreadyUsed > 0 && item.isFreshTrigger !== true) {
+        if (
+          (alreadyUsed > 0 || isRequireFreshFlipForFirstEntry()) &&
+          item.isFreshTrigger !== true
+        ) {
           continue;
         }
 
@@ -1647,9 +1671,12 @@ async function flushTradeCandidateQueue() {
               ...(savedTrade?._orderId ? { orderId: savedTrade._orderId } : {})
             };
 
-            // Always guarantee an MTF Alignment Alert block exists before
-            // printing Recommended Trade so entry delay vs discovery time is visible.
-            if (isAlignmentConfirmationAlertEnabled()) {
+            // Only emit an MTF Alignment Alert before Recommended Trade when
+            // it satisfies alignment alert rules (never emit flip: none / N/A).
+            if (
+              isAlignmentConfirmationAlertEnabled() &&
+              shouldEmitMtfAlignmentAlert(signal, false)
+            ) {
               const alignKey = persistentNotificationKey(
                 ALIGNMENT_PREFIX,
                 signal
@@ -1823,14 +1850,17 @@ async function evaluateSymbol(
     discoveredRoot = null,
     prewarmedTvRating = null,
     skipFreshBucketGraceMs = 0,
-    mtfMaxAttempts = 1
+    mtfMaxAttempts = 1,
+    forceRecheck = false
   } = {}
 ) {
   if (evaluatingSymbols.has(symbol)) {
-    // Only queue a follow-up recheck for a new discoveredRoot or a post-grace
-    // scan (skipFreshBucketGraceMs === 0); skip duplicate overlapping triggers.
+    // Queue a follow-up recheck for new discoveredRoot, post-grace scan,
+    // or explicit live WS candle-open events (forceRecheck).
     const shouldRecheck =
-      discoveredRoot?.newlyDiscovered === true || skipFreshBucketGraceMs === 0;
+      forceRecheck === true ||
+      discoveredRoot?.newlyDiscovered === true ||
+      skipFreshBucketGraceMs === 0;
     if (sendAlerts && startupReady && shouldRecheck) {
       if (discoveredRoot) {
         pendingDiscoveredRootBySymbol.set(
@@ -1848,7 +1878,8 @@ async function evaluateSymbol(
           prevOpts !== undefined
             ? Math.min(prevOpts.skipFreshBucketGraceMs, skipFreshBucketGraceMs)
             : skipFreshBucketGraceMs,
-        mtfMaxAttempts: Math.max(prevOpts?.mtfMaxAttempts || 1, mtfMaxAttempts)
+        mtfMaxAttempts: Math.max(prevOpts?.mtfMaxAttempts || 1, mtfMaxAttempts),
+        forceRecheck: prevOpts?.forceRecheck === true || forceRecheck === true
       });
 
       recheckAfterEvalSymbols.add(symbol);
@@ -1944,7 +1975,11 @@ async function evaluateSymbol(
     const mtfCandles = await ensureFreshMtfCandles(
       symbol,
       await getMtfCandlesParallel(symbol),
-      { skipFreshBucketGraceMs, maxAttempts: mtfMaxAttempts }
+      {
+        skipFreshBucketGraceMs,
+        maxAttempts: mtfMaxAttempts,
+        priority: true
+      }
     );
 
     const evalMarketData = await getMarketDataSafe(symbol, {
@@ -2072,7 +2107,8 @@ async function evaluateSymbol(
         delayOverrideMs: 0,
         discoveredRoot: pendingDiscoveredRoot,
         skipFreshBucketGraceMs: recheckOpts.skipFreshBucketGraceMs ?? 0,
-        mtfMaxAttempts: recheckOpts.mtfMaxAttempts ?? 1
+        mtfMaxAttempts: recheckOpts.mtfMaxAttempts ?? 1,
+        forceRecheck: recheckOpts.forceRecheck === true
       });
     }
   }
@@ -2280,8 +2316,15 @@ async function handleKline(msg) {
           confirmedEntry.candle.open_time >= pendingUnconfirmed
         ) {
           unconfirmedClosedCandleByKey.delete(bufferKey);
+          unconfirmedClosedSeenAtByKey.delete(bufferKey);
         }
       } else if (savedUnconfirmedClosedOpen > 0) {
+        if (
+          unconfirmedClosedCandleByKey.get(bufferKey) !==
+          savedUnconfirmedClosedOpen
+        ) {
+          unconfirmedClosedSeenAtByKey.set(bufferKey, nowMs);
+        }
         unconfirmedClosedCandleByKey.set(bufferKey, savedUnconfirmedClosedOpen);
       }
     }
@@ -2310,7 +2353,8 @@ async function handleKline(msg) {
         scheduleSymbolEvaluation(details.symbol, {
           immediate: true,
           delayOverrideMs: 0,
-          skipFreshBucketGraceMs: LIVE_MTF_FRESH_GRACE_MS
+          skipFreshBucketGraceMs: LIVE_MTF_FRESH_GRACE_MS,
+          forceRecheck: true
         });
       }
     } else if (!isBoundaryScanEnabled()) {
@@ -2347,7 +2391,8 @@ function scheduleSymbolEvaluation(
     delayOverrideMs = null,
     discoveredRoot = null,
     skipFreshBucketGraceMs = 0,
-    mtfMaxAttempts = 1
+    mtfMaxAttempts = 1,
+    forceRecheck = false
   } = {}
 ) {
   if (!symbol) {
@@ -2377,6 +2422,8 @@ function scheduleSymbolEvaluation(
       existing.mtfMaxAttempts || 1,
       mtfMaxAttempts
     );
+    existing.forceRecheck =
+      existing.forceRecheck === true || forceRecheck === true;
 
     const shouldPreempt =
       (immediate && !existing.immediate) ||
@@ -2395,7 +2442,8 @@ function scheduleSymbolEvaluation(
     pendingEvaluations.delete(symbol);
     void processSymbol(symbol, entry?.discoveredRoot || null, {
       skipFreshBucketGraceMs: entry?.skipFreshBucketGraceMs ?? 0,
-      mtfMaxAttempts: entry?.mtfMaxAttempts ?? 1
+      mtfMaxAttempts: entry?.mtfMaxAttempts ?? 1,
+      forceRecheck: entry?.forceRecheck === true
     });
   }, delayMs);
 
@@ -2405,7 +2453,8 @@ function scheduleSymbolEvaluation(
     delayMs,
     discoveredRoot: mergedDiscoveredRoot,
     skipFreshBucketGraceMs,
-    mtfMaxAttempts
+    mtfMaxAttempts,
+    forceRecheck
   });
 }
 
@@ -2425,7 +2474,8 @@ async function processSymbol(symbol, discoveredRoot = null, options = {}) {
     await evaluateSymbol(symbol, {
       ...(discoveredRoot ? { discoveredRoot } : {}),
       skipFreshBucketGraceMs: options.skipFreshBucketGraceMs ?? 0,
-      mtfMaxAttempts: options.mtfMaxAttempts ?? 1
+      mtfMaxAttempts: options.mtfMaxAttempts ?? 1,
+      forceRecheck: options.forceRecheck === true
     });
   } catch (error) {
     console.error(
@@ -2569,11 +2619,13 @@ async function seedHistoricalCandles(symbolList) {
     await Promise.all(
       TIMEFRAMES.map(async (timeframe) => {
         try {
+          const tfLimit = timeframe === 'D' ? 200 : limit;
           const candles = await fetchKlinesWithRetry(
             symbol,
             timeframe,
-            limit,
-            3
+            tfLimit,
+            3,
+            { requireNonEmpty: true }
           );
 
           if (Array.isArray(candles) && candles.length > 0) {
@@ -3072,7 +3124,6 @@ async function sendSummaryWithTvAndDispatch(
   scanType,
   { scanStartedAt } = {}
 ) {
-  let tvRatingsBySymbol = new Map();
   const keyedSummary = (summary || []).map((root) => ({
     ...root,
     summaryKey: root.summaryKey || rootSummaryKey(root)
@@ -3086,65 +3137,78 @@ async function sendSummaryWithTvAndDispatch(
     targetSummary = keyedSummary.filter((_, idx) => !unseenFlags[idx]);
   }
 
-  if (targetSummary.length > 0) {
-    tvRatingsBySymbol = await prewarmTradingViewRatings(targetSummary, {
-      timeoutMs: TV_SUMMARY_WAIT_MS,
-      ignoreUnavailableCache: true,
-      retryMissing: true,
-      priority: true
-    });
-    const enrichedSummary = attachTvRatingsToRoots(
-      targetSummary,
-      tvRatingsBySymbol
-    );
-    const missingTvSymbols = enrichedSummary
-      .filter((root) => root?.tvScoreAvailable !== true)
-      .map((root) => root.symbol)
-      .filter(Boolean);
-    if (missingTvSymbols.length > 0) {
-      const covered = enrichedSummary.length - missingTvSymbols.length;
-      console.warn(
-        `[strategyEngine] ${scanType} summary tvScore coverage: ` +
-          `${covered}/${enrichedSummary.length} ` +
-          `(missing: ${missingTvSymbols.join(', ')})`
+  const rootSymbols = (roots || [])
+    .map((root) => String(root?.symbol || '').trim().toUpperCase())
+    .filter(Boolean);
+  const cachedTvMap =
+    typeof getCachedTradingViewRatings === 'function'
+      ? getCachedTradingViewRatings(rootSymbols, { allowStale: true })
+      : new Map();
+
+  // Dispatch active roots immediately in parallel so summary TV prewarm and
+  // chunked Telegram summary messages never stall boundary flip entries.
+  const dispatchPromise = dispatchRoots(roots, {
+    skipPrewarm: true,
+    tvRatingsBySymbol: cachedTvMap
+  });
+
+  const summaryPromise = (async () => {
+    if (targetSummary.length > 0) {
+      const tvRatingsBySymbol = await prewarmTradingViewRatings(targetSummary, {
+        timeoutMs: TV_SUMMARY_WAIT_MS,
+        ignoreUnavailableCache: true,
+        retryMissing: true,
+        priority: true
+      });
+      const enrichedSummary = attachTvRatingsToRoots(
+        targetSummary,
+        tvRatingsBySymbol
       );
-    }
-    const summarySymbols = new Set(
-      targetSummary.map((root) => String(root?.symbol || '').trim().toUpperCase())
-    );
-    const extraRoots = (roots || []).filter(
-      (root) =>
-        root?.symbol &&
-        !summarySymbols.has(String(root.symbol).trim().toUpperCase())
-    );
-    await sendRootSummary(enrichedSummary, scanType, {
-      scanStartedAt,
-      alreadyFilteredUnseen: scanType !== 'startup'
-    });
-    await dispatchRoots(roots, {
-      skipPrewarm: true,
-      tvRatingsBySymbol
-    });
-    if (extraRoots.length > 0) {
-      void prewarmTradingViewRatings(extraRoots, {
+      const missingTvSymbols = enrichedSummary
+        .filter((root) => root?.tvScoreAvailable !== true)
+        .map((root) => root.symbol)
+        .filter(Boolean);
+      if (missingTvSymbols.length > 0) {
+        const covered = enrichedSummary.length - missingTvSymbols.length;
+        console.warn(
+          `[strategyEngine] ${scanType} summary tvScore coverage: ` +
+            `${covered}/${enrichedSummary.length} ` +
+            `(missing: ${missingTvSymbols.join(', ')})`
+        );
+      }
+      const summarySymbols = new Set(
+        targetSummary.map((root) =>
+          String(root?.symbol || '').trim().toUpperCase()
+        )
+      );
+      const extraRoots = (roots || []).filter(
+        (root) =>
+          root?.symbol &&
+          !summarySymbols.has(String(root.symbol).trim().toUpperCase())
+      );
+      await sendRootSummary(enrichedSummary, scanType, {
+        scanStartedAt,
+        alreadyFilteredUnseen: scanType !== 'startup'
+      });
+      if (extraRoots.length > 0) {
+        void prewarmTradingViewRatings(extraRoots, {
+          timeoutMs: TV_PREWARM_WAIT_MS,
+          priority: false
+        });
+      }
+    } else {
+      await sendRootSummary([], scanType, {
+        scanStartedAt,
+        alreadyFilteredUnseen: scanType !== 'startup'
+      });
+      void prewarmTradingViewRatings(roots, {
         timeoutMs: TV_PREWARM_WAIT_MS,
-        priority: false
+        retryMissing: false
       });
     }
-  } else {
-    await sendRootSummary([], scanType, {
-      scanStartedAt,
-      alreadyFilteredUnseen: scanType !== 'startup'
-    });
-    const map = await prewarmTradingViewRatings(roots, {
-      timeoutMs: TV_PREWARM_WAIT_MS,
-      retryMissing: false
-    });
-    await dispatchRoots(roots, {
-      skipPrewarm: true,
-      tvRatingsBySymbol: map
-    });
-  }
+  })();
+
+  await Promise.all([summaryPromise, dispatchPromise]);
 }
 
 async function runInitialScan(symbolList) {
@@ -3182,8 +3246,11 @@ async function runInitialScan(symbolList) {
       }
 
       if (stillStaleSymbols.size > 0) {
+        const sample = [...stillStaleSymbols].slice(0, 25).join(', ');
+        const suffix =
+          stillStaleSymbols.size > 25 ? ', ...' : '';
         console.warn(
-          `[strategyEngine] Startup retry finished with ${stillStaleSymbols.size} symbol(s) still missing current 1D candle.`
+          `[strategyEngine] Startup retry finished with ${stillStaleSymbols.size} symbol(s) still missing current 1D candle: ${sample}${suffix}`
         );
       }
     }
