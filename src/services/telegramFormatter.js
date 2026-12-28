@@ -142,30 +142,39 @@ function formatSummaryTelegram(signals) {
 function formatSummaryTelegramChunks(signals, maxLength = 3500) {
   const entries = dedupeSummarySignals(signals);
 
-  const header = `Valid 1D signals: ${entries.length}\nA-Z list:`;
+  const baseTitle = `Valid 1D signals: ${entries.length}`;
+  const listHeading = 'A-Z list:';
+  const headerReserve = baseTitle.length + 16 + 1 + listHeading.length;
 
-  const chunks = [];
+  const lineGroups = [];
   let lines = [];
-  let currentLength = header.length;
+  let currentLength = headerReserve;
 
   for (const entry of entries) {
     const line = `${entry.symbol}: ${formatTvRating(entry)}`;
 
     if (lines.length && currentLength + line.length + 1 > maxLength) {
-      chunks.push(`${header}\n${lines.join('\n')}`);
+      lineGroups.push(lines);
       lines = [];
-      currentLength = header.length;
+      currentLength = headerReserve;
     }
 
     lines.push(line);
     currentLength += line.length + 1;
   }
 
-  if (lines.length || chunks.length === 0) {
-    chunks.push(`${header}\n${lines.join('\n')}`);
+  if (lines.length || lineGroups.length === 0) {
+    lineGroups.push(lines);
   }
 
-  return chunks;
+  const totalParts = lineGroups.length;
+  return lineGroups.map((group, idx) => {
+    const title =
+      totalParts > 1
+        ? `${baseTitle} (Part ${idx + 1}/${totalParts})`
+        : baseTitle;
+    return `${title}\n${listHeading}\n${group.join('\n')}`;
+  });
 }
 
 function formatIsoTime(raw) {
