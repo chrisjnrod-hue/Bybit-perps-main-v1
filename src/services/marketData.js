@@ -17,6 +17,15 @@ const GOOD_SNAPSHOT_MAX_AGE_MS = Math.max(
   5000,
   Number(config.GOOD_MARKET_SNAPSHOT_MAX_AGE_MS || 5 * 60 * 1000)
 );
+const GOOD_PRICE_MAX_AGE_MS = Math.max(
+  1000,
+  Number(config.GOOD_MARKET_PRICE_MAX_AGE_MS || 10 * 1000)
+);
+
+function parsePositiveNumber(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
 
 function calculateMarketData(symbol, snapshot = {}) {
   const bids = Array.isArray(snapshot.bids) ? snapshot.bids : [];
@@ -58,6 +67,7 @@ function calculateMarketData(symbol, snapshot = {}) {
     bidDepthUsd,
     askDepthUsd,
     topOfBookDepthUsd: Math.min(bidDepthUsd, askDepthUsd),
+    openInterest: parsePositiveNumber(snapshot.openInterest),
     fundingRate: Number(snapshot.fundingRate || 0),
     fundingTime: snapshot.fundingTime || null
   };
@@ -78,11 +88,15 @@ function applyLastGoodFallback(symbol, current) {
     prevEntry && now - prevEntry.updatedAt <= GOOD_SNAPSHOT_MAX_AGE_MS
       ? prevEntry.data
       : null;
+  const prevPriceValid =
+    prevEntry &&
+    Number(prevEntry.priceUpdatedAt || 0) > 0 &&
+    now - prevEntry.priceUpdatedAt <= GOOD_PRICE_MAX_AGE_MS
+      ? Number(prevEntry.data?.lastPrice || 0)
+      : 0;
 
-  const lastPrice =
-    Number(current?.lastPrice || 0) > 0
-      ? Number(current.lastPrice)
-      : Number(prev?.lastPrice || 0);
+  const currentLastPrice = Number(current?.lastPrice || 0);
+  const lastPrice = currentLastPrice > 0 ? currentLastPrice : prevPriceValid;
 
   const volume24hUsd =
     Number(current?.volume24hUsd || 0) > 0
@@ -119,6 +133,10 @@ function applyLastGoodFallback(symbol, current) {
       ? Number(current.topOfBookDepthUsd)
       : Math.min(bidDepthUsd, askDepthUsd);
 
+  const openInterest =
+    parsePositiveNumber(current?.openInterest) ??
+    parsePositiveNumber(prev?.openInterest);
+
   const fundingRate =
     Number.isFinite(Number(current?.fundingRate)) &&
     Number(current?.fundingRate) !== 0
@@ -137,6 +155,7 @@ function applyLastGoodFallback(symbol, current) {
     bidDepthUsd,
     askDepthUsd,
     topOfBookDepthUsd,
+    openInterest,
     fundingRate,
     fundingTime: current?.fundingTime ?? prev?.fundingTime ?? null
   };
@@ -144,6 +163,10 @@ function applyLastGoodFallback(symbol, current) {
   if (lastPrice > 0 && (volume24hUsd > 0 || spreadPct > 0)) {
     lastGoodSnapshotBySymbol.set(symbol, {
       updatedAt: now,
+      priceUpdatedAt:
+        currentLastPrice > 0
+          ? now
+          : Number(prevEntry?.priceUpdatedAt || 0),
       data: merged
     });
   }
@@ -170,6 +193,7 @@ async function fetchRestSnapshot(symbol, { includeFunding = true } = {}) {
     volume24hUsd: Number(
       ticker?.turnover24h || ticker?.volume24hUsd || ticker?.volume24h || 0
     ),
+    openInterest: parsePositiveNumber(ticker?.openInterest),
     fundingRate: Number(funding?.fundingRate || 0),
     fundingTime: funding?.fundingTime || null
   };
@@ -186,8 +210,9 @@ async function buildMarketData(symbol) {
     if (needsRestBackfill(calculated)) {
       const now = Date.now();
       const nextAllowedAt = restFallbackCooldownBySymbol.get(symbol) || 0;
+      const missingPrice = !(Number(calculated.lastPrice || 0) > 0);
 
-      if (now >= nextAllowedAt) {
+      if (missingPrice || now >= nextAllowedAt) {
         restFallbackCooldownBySymbol.set(
           symbol,
           now + REST_FALLBACK_COOLDOWN_MS
@@ -214,6 +239,8 @@ async function buildMarketData(symbol) {
             calculated.volume24hUsd > 0
               ? calculated.volume24hUsd
               : restCalculated.volume24hUsd,
+          openInterest:
+            calculated.openInterest ?? restCalculated.openInterest,
           fundingRate: calculated.fundingRate || restCalculated.fundingRate,
           fundingTime: calculated.fundingTime || restCalculated.fundingTime
         });
