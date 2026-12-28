@@ -210,9 +210,8 @@ async function buildMarketData(symbol) {
     if (needsRestBackfill(calculated)) {
       const now = Date.now();
       const nextAllowedAt = restFallbackCooldownBySymbol.get(symbol) || 0;
-      const missingPrice = !(Number(calculated.lastPrice || 0) > 0);
 
-      if (missingPrice || now >= nextAllowedAt) {
+      if (now >= nextAllowedAt) {
         restFallbackCooldownBySymbol.set(
           symbol,
           now + REST_FALLBACK_COOLDOWN_MS
