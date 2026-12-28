@@ -343,6 +343,15 @@ function evaluateMtfAlignment(
   const nextEmittedFlipKeys = new Set(seenFlipKeys);
   if (alignmentFlip && latestFlippedBullish?.flipKey) {
     nextEmittedFlipKeys.add(latestFlippedBullish.flipKey);
+    // Mark all other strict flips that were already active in this same
+    // alignment event so a second alert does not fire minutes later while
+    // MTF remains continuously aligned.
+    for (const tf of flippedBullish) {
+      const candleTime = flipCandleTimes[tf];
+      if (candleTime !== null) {
+        nextEmittedFlipKeys.add(`${tf}:${candleTime}`);
+      }
+    }
   }
 
   return {
