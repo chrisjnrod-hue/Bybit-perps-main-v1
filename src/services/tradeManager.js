@@ -61,6 +61,44 @@ function getMaxAllowedSpreadPct() {
   return Number.isFinite(configured) && configured > 0 ? configured : 0.12;
 }
 
+function getMaxEntryDelaySeconds() {
+  const raw =
+    config.MAX_ENTRY_DELAY_SECONDS !== undefined
+      ? config.MAX_ENTRY_DELAY_SECONDS
+      : process.env.MAX_ENTRY_DELAY_SECONDS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return 60;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 60;
+}
+
+function getMaxFlipDriftPercent() {
+  const raw =
+    config.MAX_FLIP_DRIFT_PERCENT !== undefined
+      ? config.MAX_FLIP_DRIFT_PERCENT
+      : process.env.MAX_FLIP_DRIFT_PERCENT;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return 0.8;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 0.8;
+}
+
+function isRequireFreshFlipForFirstEntry() {
+  const raw =
+    config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY !== undefined
+      ? config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY
+      : process.env.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY;
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    return true;
+  }
+  if (typeof raw === 'boolean') return raw;
+  return !['0', 'false', 'no', 'off'].includes(
+    String(raw).trim().toLowerCase()
+  );
+}
+
 function normalizeTradeSide(side = 'long') {
   const s = String(side || 'long').trim().toLowerCase();
   if (s === 'short' || s === 'sell') return 'short';
@@ -74,6 +112,56 @@ function toBybitSide(side = 'long') {
 function shouldOpenTrade(signal, market) {
   if (!signal || signal.decision !== 'accept') {
     return { open: false, reason: 'signal not accepted' };
+  }
+
+  const flipTf =
+    signal.latestFlippedBullishTimeframe ||
+    signal.mtfLatestFlippedBullish ||
+    null;
+  const rawFlipTime = Number(signal.mtfLatestFlipCandleTime || 0);
+  const flipTimeMs =
+    rawFlipTime > 0
+      ? rawFlipTime < 1e12
+        ? rawFlipTime * 1000
+        : rawFlipTime
+      : 0;
+  const hasStrictFlip =
+    signal.isNewStrictMtfFlip === true ||
+    (signal.mtfAlignmentFlip === true && Boolean(flipTf) && flipTimeMs > 0);
+
+  if (isRequireFreshFlipForFirstEntry() && !hasStrictFlip) {
+    return {
+      open: false,
+      reason: 'fresh MTF flip candle required for entry'
+    };
+  }
+
+  const maxEntryDelaySec = getMaxEntryDelaySeconds();
+  if (maxEntryDelaySec > 0 && flipTimeMs > 0) {
+    const ageMs = Date.now() - flipTimeMs;
+    if (ageMs > maxEntryDelaySec * 1000) {
+      return {
+        open: false,
+        reason: `stale flip entry (${(ageMs / 1000).toFixed(1)}s > max ${maxEntryDelaySec}s)`
+      };
+    }
+  }
+
+  const maxFlipDriftPct = getMaxFlipDriftPercent();
+  const flipOpenPrice = Number(signal.mtfLatestFlipOpenPrice || 0);
+  const currentPrice = Number(market?.lastPrice || signal?.price || 0);
+  if (maxFlipDriftPct > 0 && flipOpenPrice > 0 && currentPrice > 0) {
+    const side = normalizeTradeSide(signal?.side || 'long');
+    const driftPct =
+      side === 'short'
+        ? ((flipOpenPrice - currentPrice) / flipOpenPrice) * 100
+        : ((currentPrice - flipOpenPrice) / flipOpenPrice) * 100;
+    if (driftPct > maxFlipDriftPct) {
+      return {
+        open: false,
+        reason: `price drifted ${driftPct.toFixed(2)}% from flip open ${flipOpenPrice} (max ${maxFlipDriftPct}%)`
+      };
+    }
   }
 
   if (
@@ -287,6 +375,8 @@ function buildTradePlan(signal, market, sizing = null) {
     customScore: Number(signal.customScore),
     adx: signal.adx || null,
     openInterest: signal.openInterest || null,
+    mtfLatestFlipCandleTime: Number(signal.mtfLatestFlipCandleTime || 0) || null,
+    mtfLatestFlipOpenPrice: Number(signal.mtfLatestFlipOpenPrice || 0) || null,
     network: envInfo.network,
     orderBaseUrl: envInfo.baseUrl
   };
