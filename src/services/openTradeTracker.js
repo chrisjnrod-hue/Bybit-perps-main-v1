@@ -1743,6 +1743,10 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
 
     await saveOpenTrade(tradeToSave);
 
+    const breakEvenEnabled =
+      String(config.BREAK_EVEN_MODE || 'off').trim().toLowerCase() !== 'off' ||
+      Boolean(config.BREAK_EVEN_ACTIVE);
+
     void safeSendTradeAlert(
       formatTrailingStopAlert({
         symbol,
@@ -1751,7 +1755,10 @@ async function updateTradeFromMarket(symbol, currentPrice, candles) {
         entryPrice: Number(trade.entry_price || 0),
         previousStop: prevStop,
         newStop: persistedStop,
-        currentPrice: effectivePrice
+        currentPrice: effectivePrice,
+        ...(breakEvenEnabled
+          ? {}
+          : { isBreakEven: false })
       }),
       `trade-sl-moved:${symbol}:${persistedStop}`,
       TRADE_ALERT_DEDUPE_TTL_MS
