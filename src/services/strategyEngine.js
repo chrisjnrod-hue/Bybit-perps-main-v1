@@ -190,17 +190,6 @@ const LIVE_MTF_FRESH_GRACE_MS = Math.max(
   0,
   Number(config.LIVE_MTF_FRESH_GRACE_MS ?? 1200)
 );
-const UNCONFIRMED_CANDLE_GRACE_MS = Math.max(
-  0,
-  Number(config.UNCONFIRMED_CANDLE_GRACE_MS ?? 1500)
-);
-function isRequireFreshFlipForFirstEntry() {
-  return readBoolEnv(
-    config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY ??
-      process.env.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY,
-    true
-  );
-}
 const TV_PREWARM_WAIT_MS = Math.max(
   500,
   Number(config.TV_PREWARM_WAIT_MS ?? 4000)
@@ -221,10 +210,7 @@ const DEFAULT_SCAN_CONCURRENCY = 16;
 const DEFAULT_DISPATCH_CONCURRENCY = 8;
 const DEFAULT_TRADE_CONCURRENCY = 4;
 const DEFAULT_SEED_CONCURRENCY = 4;
-const SUMMARY_CHUNK_INTERVAL_MS = Math.max(
-  400,
-  Number(config.TELEGRAM_SEND_DELAY_MS ?? 250)
-);
+const SUMMARY_CHUNK_INTERVAL_MS = 200;
 
 const ROOT_DEBUG_SYMBOLS = new Set([
   'TRUSTUSDT',
@@ -255,8 +241,6 @@ let lastScheduledCloseLeastSlotMs = 0;
 let tradeQueueTimer = null;
 let liveRootQueueTimer = null;
 let klineArrivalSeq = 0;
-let mainnetStartDailyOpenTime = 0;
-let mainnetGateOpenedLogged = false;
 let activeBatchScanPromise = Promise.resolve();
 
 const symbols = new Set();
@@ -278,8 +262,8 @@ const lastDailyDbWriteAtBySymbol = new Map();
 const mtfRefreshCooldownByKey = new Map();
 const dailyRefreshCooldownBySymbol = new Map();
 const lastEvaluatedMtfBucketBySymbol = new Map();
-const unconfirmedClosedCandleByKey = new Map();
-const unconfirmedClosedSeenAtByKey = new Map();
+const inFlightRecommendationKeys = new Set();
+const inFlightRecommendationCountsBySymbol = new Map();
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -395,48 +379,8 @@ function hasLiveAccountConfig() {
   );
 }
 
-function isMainnetExecution() {
-  if (typeof getExecutionEnv === 'function') {
-    const env = getExecutionEnv();
-    if (env && typeof env.isMainnet === 'boolean') {
-      return env.isMainnet;
-    }
-  }
-  const useTestnet = readBoolEnv(config.BYBIT_USE_TESTNET, false);
-  const useDemo = readBoolEnv(config.BYBIT_USE_DEMO, false);
-  const mainnet = readBoolEnv(config.MAINNET, true);
-  return mainnet && !useTestnet && !useDemo;
-}
-
-function isMainnetEntryGateOpen(nowMs = Date.now()) {
-  if (!isMainnetExecution() || mainnetStartDailyOpenTime <= 0) {
-    return true;
-  }
-
-  const currentDailyOpen = getCurrentDailyOpenTime(nowMs);
-  if (currentDailyOpen > mainnetStartDailyOpenTime) {
-    if (!mainnetGateOpenedLogged) {
-      mainnetGateOpenedLogged = true;
-      console.log(
-        `[strategyEngine] Mainnet live-entry gate opened at new 1D candle boundary (${new Date(currentDailyOpen).toISOString()}).`
-      );
-    }
-    return true;
-  }
-
-  return false;
-}
-
-function isSwapWeakestEnabled() {
-  return readBoolEnv(config.SWAP_WEAKEST_TRADE_WHEN_FULL, false);
-}
-
 function shouldQueueTrades() {
-  return (
-    isOpenTradesEnabled() &&
-    hasLiveAccountConfig() &&
-    isMainnetEntryGateOpen()
-  );
+  return isOpenTradesEnabled() && hasLiveAccountConfig();
 }
 
 function isAlignmentConfirmationAlertEnabled() {
@@ -876,13 +820,13 @@ async function fetchKlinesWithRetry(
   timeframe,
   limit,
   maxAttempts = 3,
-  { requireNonEmpty = false, priority = false } = {}
+  { requireNonEmpty = false } = {}
 ) {
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      const candles = await fetchKlines(symbol, timeframe, limit, { priority });
+      const candles = await fetchKlines(symbol, timeframe, limit);
       const list = Array.isArray(candles) ? candles : [];
 
       if (requireNonEmpty && list.length === 0 && attempt < maxAttempts) {
@@ -990,7 +934,7 @@ async function ensureFreshDailyCandles(
 async function ensureFreshMtfCandles(
   symbol,
   mtfCandles,
-  { skipFreshBucketGraceMs = 0, maxAttempts = 1, priority = false } = {}
+  { skipFreshBucketGraceMs = 0, maxAttempts = 1 } = {}
 ) {
   const nowMs = Date.now();
   const refreshed = { ...mtfCandles };
@@ -1013,31 +957,12 @@ async function ensureFreshMtfCandles(
     const inFreshBucketGrace =
       skipFreshBucketGraceMs > 0 &&
       nowMs - currentBucketOpen < skipFreshBucketGraceMs;
-    const cooldownKey = `${symbol}:${timeframe}`;
-    let unconfirmedClosedOpen =
-      unconfirmedClosedCandleByKey.get(cooldownKey) || 0;
-    if (
-      unconfirmedClosedOpen > 0 &&
-      currentBucketOpen - unconfirmedClosedOpen > tfMs
-    ) {
-      unconfirmedClosedCandleByKey.delete(cooldownKey);
-      unconfirmedClosedSeenAtByKey.delete(cooldownKey);
-      unconfirmedClosedOpen = 0;
-    }
-    const unconfirmedSeenAt =
-      unconfirmedClosedSeenAtByKey.get(cooldownKey) || 0;
-    const pastUnconfirmedGrace =
-      UNCONFIRMED_CANDLE_GRACE_MS <= 0 ||
-      unconfirmedSeenAt <= 0 ||
-      nowMs - unconfirmedSeenAt >= UNCONFIRMED_CANDLE_GRACE_MS;
-    const needsClosedRefresh =
-      unconfirmedClosedOpen > 0 && !inFreshBucketGrace && pastUnconfirmedGrace;
 
     if (
       missingHistory ||
-      needsClosedRefresh ||
       (latestOpen < currentBucketOpen && !inFreshBucketGrace)
     ) {
+      const cooldownKey = `${symbol}:${timeframe}`;
       const nextAllowedAt = mtfRefreshCooldownByKey.get(cooldownKey) || 0;
 
       if (missingHistory || nowMs >= nextAllowedAt) {
@@ -1048,7 +973,6 @@ async function ensureFreshMtfCandles(
         staleTimeframes.push({
           timeframe,
           currentBucketOpen,
-          unconfirmedClosedOpen,
           limit: missingHistory ? 120 : 5
         });
       }
@@ -1061,14 +985,14 @@ async function ensureFreshMtfCandles(
 
   await Promise.all(
     staleTimeframes.map(
-      async ({ timeframe, currentBucketOpen, unconfirmedClosedOpen, limit }) => {
+      async ({ timeframe, currentBucketOpen, limit }) => {
         try {
           const fresh = await fetchKlinesWithRetry(
             symbol,
             timeframe,
             limit,
             maxAttempts,
-            { requireNonEmpty: maxAttempts > 1, priority }
+            { requireNonEmpty: maxAttempts > 1 }
           );
 
           if (Array.isArray(fresh) && fresh.length > 0) {
@@ -1080,34 +1004,9 @@ async function ensureFreshMtfCandles(
               Array.isArray(updated) && updated.length > 0
                 ? Number(updated[updated.length - 1]?.open_time || 0)
                 : 0;
-            const tfKey = `${symbol}:${timeframe}`;
 
-            if (unconfirmedClosedOpen > 0) {
-              const hasConfirmedBar = fresh.some(
-                (bar) => Number(bar?.open_time || 0) === unconfirmedClosedOpen
-              );
-              const oldestFreshOpen = fresh.reduce((min, bar) => {
-                const t = Number(bar?.open_time || 0);
-                return t > 0 && t < min ? t : min;
-              }, Infinity);
-              const passedBar =
-                Number.isFinite(oldestFreshOpen) &&
-                oldestFreshOpen > unconfirmedClosedOpen;
-              if (
-                (hasConfirmedBar || passedBar) &&
-                (unconfirmedClosedCandleByKey.get(tfKey) || 0) ===
-                  unconfirmedClosedOpen
-              ) {
-                unconfirmedClosedCandleByKey.delete(tfKey);
-                unconfirmedClosedSeenAtByKey.delete(tfKey);
-              }
-            }
-
-            if (
-              updatedOpen >= currentBucketOpen &&
-              !unconfirmedClosedCandleByKey.has(tfKey)
-            ) {
-              mtfRefreshCooldownByKey.delete(tfKey);
+            if (updatedOpen >= currentBucketOpen) {
+              mtfRefreshCooldownByKey.delete(`${symbol}:${timeframe}`);
             }
           }
         } catch (error) {
@@ -1447,9 +1346,16 @@ async function flushTradeCandidateQueue() {
         continue;
       }
 
-      const maxOpenTrades = Math.max(1, Number(config.MAX_OPEN_TRADES || 3));
+      const maxOpenTrades = Number(config.MAX_OPEN_TRADES || 3);
       const currentOpenTrades = await countOpenTrades();
-      let availableSlots = Math.max(0, maxOpenTrades - currentOpenTrades);
+      const availableSlots = Math.max(
+        0,
+        maxOpenTrades - currentOpenTrades
+      );
+
+      if (availableSlots <= 0) {
+        continue;
+      }
 
       const keyed = ranked.map((candidate) => ({
         ...candidate,
@@ -1476,27 +1382,29 @@ async function flushTradeCandidateQueue() {
       ]);
 
       const usedBySymbolKey = new Map();
-      const allEligible = [];
+      const eligibleBatch = [];
 
       for (let idx = 0; idx < keyed.length; idx += 1) {
+        if (eligibleBatch.length >= availableSlots) {
+          break;
+        }
+
         const item = keyed[idx];
-        if (sentFlags[idx]) {
+        if (sentFlags[idx] || inFlightRecommendationKeys.has(item.key)) {
           continue;
         }
 
         const symKey = dailySignalKey(item.signal);
         const alreadyUsed = usedBySymbolKey.has(symKey)
           ? usedBySymbolKey.get(symKey)
-          : Number(usedCounts[idx] || 0);
+          : Number(usedCounts[idx] || 0) +
+            Number(inFlightRecommendationCountsBySymbol.get(symKey) || 0);
 
         if (alreadyUsed >= maxRootSignals) {
           continue;
         }
 
-        if (
-          (alreadyUsed > 0 || isRequireFreshFlipForFirstEntry()) &&
-          item.isFreshTrigger !== true
-        ) {
+        if (alreadyUsed > 0 && item.isFreshTrigger !== true) {
           continue;
         }
 
@@ -1505,133 +1413,28 @@ async function flushTradeCandidateQueue() {
         }
 
         usedBySymbolKey.set(symKey, alreadyUsed + 1);
-        allEligible.push(item);
-      }
-
-      if (allEligible.length === 0) {
-        continue;
-      }
-
-      let swappedCandidate = null;
-      if (availableSlots <= 0) {
-        if (!isSwapWeakestEnabled() || typeof closeTradeBySymbol !== 'function') {
-          continue;
-        }
-
-        const openTrades = await listOpenTrades().catch(() => []);
-        if (!Array.isArray(openTrades) || openTrades.length === 0) {
-          continue;
-        }
-
-        const openSymbols = openTrades
-          .map((t) => String(t?.symbol || '').trim().toUpperCase())
-          .filter(Boolean);
-        const openSymbolsSet = new Set(openSymbols);
-        const openTvMap =
-          typeof getCachedTradingViewRatings === 'function'
-            ? getCachedTradingViewRatings(openSymbols, { allowStale: true })
-            : new Map();
-
-        const useVenuePrice =
-          typeof canExecuteLiveOrders === 'function' &&
-          canExecuteLiveOrders() &&
-          typeof getExecutionEnv === 'function' &&
-          Boolean(getExecutionEnv()?.isTestnet) &&
-          typeof fetchExecutionPrice === 'function';
-
-        const scoredOpen = [];
-        for (const trade of openTrades) {
-          const sym = String(trade?.symbol || '').trim().toUpperCase();
-          const entryPrice = Number(trade?.entry_price || 0);
-          if (!sym || !(entryPrice > 0)) {
-            continue;
-          }
-
-          let currentPrice = 0;
-          if (useVenuePrice) {
-            currentPrice = Number(await fetchExecutionPrice(sym).catch(() => 0));
-          }
-          if (!(currentPrice > 0)) {
-            const md = await getMarketDataSafe(sym, {
-              maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
-            });
-            currentPrice = Number(md?.lastPrice || 0);
-          }
-          if (!(currentPrice > 0)) {
-            continue;
-          }
-
-          const side = String(trade?.side || 'long').toLowerCase();
-          const pnlPct =
-            side === 'short'
-              ? ((entryPrice - currentPrice) / entryPrice) * 100
-              : ((currentPrice - entryPrice) / entryPrice) * 100;
-          const cachedTv = openTvMap.get(sym);
-          const tvScore = Number.isFinite(Number(cachedTv?.score))
-            ? Number(cachedTv.score)
-            : null;
-
-          scoredOpen.push({ trade, symbol: sym, currentPrice, pnlPct, tvScore });
-        }
-
-        if (scoredOpen.length === 0) {
-          continue;
-        }
-
-        // Weakest = lowest live P/L %; ties within 0.15% break by lowest TV score.
-        scoredOpen.sort((a, b) => {
-          if (Math.abs(a.pnlPct - b.pnlPct) > 0.15) {
-            return a.pnlPct - b.pnlPct;
-          }
-          const aTv = a.tvScore ?? -Infinity;
-          const bTv = b.tvScore ?? -Infinity;
-          return aTv - bTv;
-        });
-
-        const weakest = scoredOpen[0];
-        const bestCandidate = allEligible.find((item) => {
-          const candSym = String(item?.signal?.symbol || '').trim().toUpperCase();
-          return candSym && !openSymbolsSet.has(candSym);
-        });
-        if (!bestCandidate) {
-          continue;
-        }
-
-        const candidateTv = Number(bestCandidate.signal?.tvScore);
-        const isLosingWeakest = weakest.pnlPct < 0;
-        const candidateClearlyStronger =
-          Number.isFinite(candidateTv) &&
-          (weakest.tvScore === null || candidateTv > weakest.tvScore + 0.05);
-
-        if (!isLosingWeakest && !candidateClearlyStronger) {
-          continue;
-        }
-
-        const closed = await closeTradeBySymbol(
-          weakest.symbol,
-          'swap_weakest_for_stronger_signal',
-          weakest.currentPrice
+        inFlightRecommendationKeys.add(item.key);
+        inFlightRecommendationCountsBySymbol.set(
+          symKey,
+          Number(inFlightRecommendationCountsBySymbol.get(symKey) || 0) + 1
         );
-        if (!closed) {
-          continue;
-        }
-
-        console.log(
-          `[strategyEngine] Swapped weakest trade ${weakest.symbol} ` +
-            `(pnlPct=${weakest.pnlPct.toFixed(2)}%, tv=${weakest.tvScore ?? 'N/A'}) ` +
-            `for ${bestCandidate.signal.symbol} (tv=${Number.isFinite(candidateTv) ? candidateTv.toFixed(2) : 'N/A'}).`
-        );
-        swappedCandidate = bestCandidate;
-        availableSlots = 1;
+        eligibleBatch.push({ ...item, symKey });
       }
-
-      const eligibleBatch = swappedCandidate
-        ? [swappedCandidate]
-        : allEligible.slice(0, availableSlots);
 
       if (eligibleBatch.length === 0) {
         continue;
       }
+
+      const releaseInFlightRecommendation = (key, symKey) => {
+        inFlightRecommendationKeys.delete(key);
+        const nextCount =
+          Number(inFlightRecommendationCountsBySymbol.get(symKey) || 0) - 1;
+        if (nextCount <= 0) {
+          inFlightRecommendationCountsBySymbol.delete(symKey);
+        } else {
+          inFlightRecommendationCountsBySymbol.set(symKey, nextCount);
+        }
+      };
 
       const tradeConcurrency = Number(
         config.TRADE_CONCURRENCY || DEFAULT_TRADE_CONCURRENCY
@@ -1640,7 +1443,9 @@ async function flushTradeCandidateQueue() {
       await mapWithConcurrency(
         eligibleBatch,
         tradeConcurrency,
-        async ({ signal, market, marketData, key }) => {
+        async ({ signal, market, key, symKey }) => {
+          let handedOffNotification = false;
+
           try {
             const plan = buildTradePlan(signal, market);
             const savedTrade = await ensureTradeFromSignal(
@@ -1671,42 +1476,9 @@ async function flushTradeCandidateQueue() {
               ...(savedTrade?._orderId ? { orderId: savedTrade._orderId } : {})
             };
 
-            // Only emit an MTF Alignment Alert before Recommended Trade when
-            // it satisfies alignment alert rules (never emit flip: none / N/A).
-            if (
-              isAlignmentConfirmationAlertEnabled() &&
-              shouldEmitMtfAlignmentAlert(signal, false)
-            ) {
-              const alignKey = persistentNotificationKey(
-                ALIGNMENT_PREFIX,
-                signal
-              );
-              if (!(await notificationWasSent(alignKey))) {
-                const alignResult = await sendTelegramBlock(
-                  formatMtfAlignmentAlert(
-                    alertData(
-                      signal,
-                      marketData || {
-                        lastPrice: filledPrice || Number(plan?.price || 0),
-                        volume24hUsd: market?.volume24hUsd,
-                        spreadPct: market?.spreadPct
-                      }
-                    )
-                  ),
-                  alignKey
-                );
-                if (alignResult) {
-                  await markNotificationSent(
-                    alignKey,
-                    signal.symbol,
-                    signal.dailyCandleTime,
-                    signal.reason
-                  );
-                }
-              }
-            }
+            handedOffNotification = true;
 
-            const result = await sendTelegramBlock(
+            void sendTelegramBlock(
               formatRecommendationTelegram({
                 symbol: signal.symbol,
                 action: 'open',
@@ -1727,21 +1499,35 @@ async function flushTradeCandidateQueue() {
                 plan: displayPlan
               }),
               key
-            );
-
-            if (result) {
-              await markNotificationSent(
-                key,
-                signal.symbol,
-                signal.dailyCandleTime,
-                signal.reason
-              );
-            }
+            )
+              .then(async (result) => {
+                if (result) {
+                  await markNotificationSent(
+                    key,
+                    signal.symbol,
+                    signal.dailyCandleTime,
+                    signal.reason
+                  );
+                }
+              })
+              .catch((error) => {
+                console.error(
+                  `Trade notification failed for ${signal.symbol}:`,
+                  error.message
+                );
+              })
+              .finally(() => {
+                releaseInFlightRecommendation(key, symKey);
+              });
           } catch (error) {
             console.error(
               `Trade candidate processing failed for ${signal.symbol}:`,
               error.message
             );
+          } finally {
+            if (!handedOffNotification) {
+              releaseInFlightRecommendation(key, symKey);
+            }
           }
         }
       );
@@ -1812,7 +1598,7 @@ async function flushLiveRootSummaryQueue() {
   const tvRatingsBySymbol = await prewarmTradingViewRatings(unseenRoots, {
     timeoutMs: TV_SUMMARY_WAIT_MS,
     ignoreUnavailableCache: true,
-    retryMissing: true,
+    retryMissing: false,
     priority: true
   });
   const enrichedRoots = attachTvRatingsToRoots(unseenRoots, tvRatingsBySymbol);
@@ -1855,12 +1641,12 @@ async function evaluateSymbol(
   } = {}
 ) {
   if (evaluatingSymbols.has(symbol)) {
-    // Queue a follow-up recheck for new discoveredRoot, post-grace scan,
-    // or explicit live WS candle-open events (forceRecheck).
+    // Queue a single coalesced follow-up recheck for new discoveredRoot,
+    // post-grace scan (skipFreshBucketGraceMs === 0), or new/confirmed MTF candle.
     const shouldRecheck =
-      forceRecheck === true ||
       discoveredRoot?.newlyDiscovered === true ||
-      skipFreshBucketGraceMs === 0;
+      skipFreshBucketGraceMs === 0 ||
+      forceRecheck === true;
     if (sendAlerts && startupReady && shouldRecheck) {
       if (discoveredRoot) {
         pendingDiscoveredRootBySymbol.set(
@@ -1879,7 +1665,7 @@ async function evaluateSymbol(
             ? Math.min(prevOpts.skipFreshBucketGraceMs, skipFreshBucketGraceMs)
             : skipFreshBucketGraceMs,
         mtfMaxAttempts: Math.max(prevOpts?.mtfMaxAttempts || 1, mtfMaxAttempts),
-        forceRecheck: prevOpts?.forceRecheck === true || forceRecheck === true
+        forceRecheck: Boolean(prevOpts?.forceRecheck || forceRecheck)
       });
 
       recheckAfterEvalSymbols.add(symbol);
@@ -1975,11 +1761,7 @@ async function evaluateSymbol(
     const mtfCandles = await ensureFreshMtfCandles(
       symbol,
       await getMtfCandlesParallel(symbol),
-      {
-        skipFreshBucketGraceMs,
-        maxAttempts: mtfMaxAttempts,
-        priority: true
-      }
+      { skipFreshBucketGraceMs, maxAttempts: mtfMaxAttempts }
     );
 
     const evalMarketData = await getMarketDataSafe(symbol, {
@@ -2055,35 +1837,33 @@ async function evaluateSymbol(
 
       let tradeMarketData = effectiveMarketData;
 
-      if (
-        shouldQueueTrades() &&
-        (signal.decision === 'accept' || signal.mtfAligned === true)
-      ) {
-        const freshTradeMarket = await getMarketDataSafe(symbol, {
-          maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
-        });
-
+      if (shouldQueueTrades()) {
         if (
-          freshTradeMarket &&
-          Number(freshTradeMarket.lastPrice || 0) > 0
+          signal.decision === 'accept' ||
+          signal.mtfAligned === true
         ) {
-          tradeMarketData = freshTradeMarket;
+          const freshTradeMarket = await getMarketDataSafe(symbol, {
+            maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
+          });
+
+          if (
+            freshTradeMarket &&
+            Number(freshTradeMarket.lastPrice || 0) > 0
+          ) {
+            tradeMarketData = freshTradeMarket;
+          }
         }
+
+        const isFreshTrigger =
+          rootDiscovered === true || signal.mtfAlignmentFlip === true;
+        queueTradeCandidate(signal, tradeMarketData, { isFreshTrigger });
       }
 
-      // Send MTF Alignment Alert FIRST so Telegram always shows discovery time
-      // before any Recommended Trade block for the opened position.
       await maybeSendAlignmentAlert(
         signal,
         tradeMarketData,
         rootDiscovered
       );
-
-      if (shouldQueueTrades()) {
-        const isFreshTrigger =
-          rootDiscovered === true || signal.mtfAlignmentFlip === true;
-        queueTradeCandidate(signal, tradeMarketData, { isFreshTrigger });
-      }
     }
 
     return {
@@ -2108,7 +1888,7 @@ async function evaluateSymbol(
         discoveredRoot: pendingDiscoveredRoot,
         skipFreshBucketGraceMs: recheckOpts.skipFreshBucketGraceMs ?? 0,
         mtfMaxAttempts: recheckOpts.mtfMaxAttempts ?? 1,
-        forceRecheck: recheckOpts.forceRecheck === true
+        forceRecheck: Boolean(recheckOpts.forceRecheck)
       });
     }
   }
@@ -2284,8 +2064,6 @@ async function handleKline(msg) {
   try {
     let candlesToSave = candles;
 
-    let savedUnconfirmedClosedOpen = 0;
-
     if (
       !isDailyTf &&
       isActiveRoot &&
@@ -2295,38 +2073,12 @@ async function handleKline(msg) {
       previousSeenEntry.candle.open_time < candles[0].open_time
     ) {
       candlesToSave = [previousSeenEntry.candle, ...candles];
-      savedUnconfirmedClosedOpen = Number(previousSeenEntry.candle.open_time || 0);
     }
 
     if (candlesToSave.length === 1) {
       await saveKline(details.symbol, details.timeframe, candlesToSave[0]);
     } else {
       await saveKlines(details.symbol, details.timeframe, candlesToSave);
-    }
-
-    if (!isDailyTf) {
-      const confirmedEntry = parsedEntries
-        .filter((entry) => entry.confirmed)
-        .sort((a, b) => b.candle.open_time - a.candle.open_time)[0];
-      if (confirmedEntry) {
-        const pendingUnconfirmed =
-          unconfirmedClosedCandleByKey.get(bufferKey) || 0;
-        if (
-          pendingUnconfirmed > 0 &&
-          confirmedEntry.candle.open_time >= pendingUnconfirmed
-        ) {
-          unconfirmedClosedCandleByKey.delete(bufferKey);
-          unconfirmedClosedSeenAtByKey.delete(bufferKey);
-        }
-      } else if (savedUnconfirmedClosedOpen > 0) {
-        if (
-          unconfirmedClosedCandleByKey.get(bufferKey) !==
-          savedUnconfirmedClosedOpen
-        ) {
-          unconfirmedClosedSeenAtByKey.set(bufferKey, nowMs);
-        }
-        unconfirmedClosedCandleByKey.set(bufferKey, savedUnconfirmedClosedOpen);
-      }
     }
 
     if (isDailyTf) {
@@ -2338,18 +2090,23 @@ async function handleKline(msg) {
     }
 
     if (isNewDailyOpen) {
+      const currentDailyOpen = getCurrentDailyOpenTime(nowMs);
+      const dailyOpenAlreadyCompleted =
+        !dailyOpenScanRunning && lastDailyOpenBoundaryAt >= currentDailyOpen;
       const inDailyOpenHandoff =
         isDailyOpenScanEnabled() &&
-        nowMs - getCurrentDailyOpenTime(nowMs) < DAILY_OPEN_HANDOFF_MS;
+        nowMs - currentDailyOpen < DAILY_OPEN_HANDOFF_MS &&
+        !dailyOpenAlreadyCompleted;
 
       if (!inDailyOpenHandoff) {
         scheduleSymbolEvaluation(details.symbol, {
           immediate: true,
-          delayOverrideMs: 0
+          delayOverrideMs: 0,
+          forceRecheck: true
         });
       }
     } else if (!isDailyTf) {
-      if (hasNewCandleOpen && isActiveRoot) {
+      if ((hasNewCandleOpen || hasConfirmedCandle) && isActiveRoot) {
         scheduleSymbolEvaluation(details.symbol, {
           immediate: true,
           delayOverrideMs: 0,
@@ -2422,8 +2179,7 @@ function scheduleSymbolEvaluation(
       existing.mtfMaxAttempts || 1,
       mtfMaxAttempts
     );
-    existing.forceRecheck =
-      existing.forceRecheck === true || forceRecheck === true;
+    existing.forceRecheck = Boolean(existing.forceRecheck || forceRecheck);
 
     const shouldPreempt =
       (immediate && !existing.immediate) ||
@@ -2443,7 +2199,7 @@ function scheduleSymbolEvaluation(
     void processSymbol(symbol, entry?.discoveredRoot || null, {
       skipFreshBucketGraceMs: entry?.skipFreshBucketGraceMs ?? 0,
       mtfMaxAttempts: entry?.mtfMaxAttempts ?? 1,
-      forceRecheck: entry?.forceRecheck === true
+      forceRecheck: Boolean(entry?.forceRecheck)
     });
   }, delayMs);
 
@@ -2454,7 +2210,7 @@ function scheduleSymbolEvaluation(
     discoveredRoot: mergedDiscoveredRoot,
     skipFreshBucketGraceMs,
     mtfMaxAttempts,
-    forceRecheck
+    forceRecheck: Boolean(forceRecheck)
   });
 }
 
@@ -2475,7 +2231,7 @@ async function processSymbol(symbol, discoveredRoot = null, options = {}) {
       ...(discoveredRoot ? { discoveredRoot } : {}),
       skipFreshBucketGraceMs: options.skipFreshBucketGraceMs ?? 0,
       mtfMaxAttempts: options.mtfMaxAttempts ?? 1,
-      forceRecheck: options.forceRecheck === true
+      forceRecheck: Boolean(options.forceRecheck)
     });
   } catch (error) {
     console.error(
@@ -2619,13 +2375,11 @@ async function seedHistoricalCandles(symbolList) {
     await Promise.all(
       TIMEFRAMES.map(async (timeframe) => {
         try {
-          const tfLimit = timeframe === 'D' ? 200 : limit;
           const candles = await fetchKlinesWithRetry(
             symbol,
             timeframe,
-            tfLimit,
-            3,
-            { requireNonEmpty: true }
+            limit,
+            3
           );
 
           if (Array.isArray(candles) && candles.length > 0) {
@@ -2652,7 +2406,7 @@ async function sendSummaryChunksSequential(chunks, batchKey) {
     const dedupeKey = `${batchKey}:chunk:${index}`;
     let delivered = false;
 
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
         const sent = await sendTelegramBlock(chunk, dedupeKey);
 
@@ -2662,13 +2416,13 @@ async function sendSummaryChunksSequential(chunks, batchKey) {
         }
       } catch (error) {
         console.error(
-          `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} failed (attempt ${attempt}/5):`,
+          `[strategyEngine] Root summary chunk ${index + 1}/${chunks.length} failed (attempt ${attempt}/3):`,
           error.message
         );
       }
 
-      if (attempt < 5) {
-        await delay(500 * attempt);
+      if (attempt < 3) {
+        await delay(250 * attempt);
       }
     }
 
@@ -3023,7 +2777,11 @@ function createStreamingRootDispatcher() {
     }
 
     const batch = prewarmBuffer.splice(0, prewarmBuffer.length);
-    prewarmTradingViewRatings(batch);
+    void prewarmTradingViewRatings(batch, {
+      timeoutMs: TV_PREWARM_WAIT_MS,
+      retryMissing: false,
+      priority: true
+    });
   }
 
   function schedulePrewarm(root) {
@@ -3122,12 +2880,41 @@ async function sendSummaryWithTvAndDispatch(
   roots,
   summary,
   scanType,
-  { scanStartedAt } = {}
+  {
+    scanStartedAt,
+    dispatchedSymbols = null,
+    waitForDispatched = null
+  } = {}
 ) {
+  let tvRatingsBySymbol = new Map();
   const keyedSummary = (summary || []).map((root) => ({
     ...root,
     summaryKey: root.summaryKey || rootSummaryKey(root)
   }));
+
+  const remainingRoots = (roots || []).filter(
+    (root) =>
+      root?.symbol &&
+      !(
+        dispatchedSymbols instanceof Set &&
+        dispatchedSymbols.has(String(root.symbol).trim().toUpperCase())
+      )
+  );
+
+  // Start trade/signal evaluation immediately without blocking on TV summary batch waits.
+  const dispatchTask = (async () => {
+    if (remainingRoots.length > 0) {
+      void prewarmTradingViewRatings(remainingRoots, {
+        timeoutMs: TV_PREWARM_WAIT_MS,
+        retryMissing: false,
+        priority: true
+      });
+      await dispatchRoots(remainingRoots, { skipPrewarm: true });
+    }
+    if (typeof waitForDispatched === 'function') {
+      await waitForDispatched();
+    }
+  })();
 
   let targetSummary = keyedSummary;
   if (scanType !== 'startup' && keyedSummary.length > 0) {
@@ -3137,27 +2924,12 @@ async function sendSummaryWithTvAndDispatch(
     targetSummary = keyedSummary.filter((_, idx) => !unseenFlags[idx]);
   }
 
-  const rootSymbols = (roots || [])
-    .map((root) => String(root?.symbol || '').trim().toUpperCase())
-    .filter(Boolean);
-  const cachedTvMap =
-    typeof getCachedTradingViewRatings === 'function'
-      ? getCachedTradingViewRatings(rootSymbols, { allowStale: true })
-      : new Map();
-
-  // Dispatch active roots immediately in parallel so summary TV prewarm and
-  // chunked Telegram summary messages never stall boundary flip entries.
-  const dispatchPromise = dispatchRoots(roots, {
-    skipPrewarm: true,
-    tvRatingsBySymbol: cachedTvMap
-  });
-
-  const summaryPromise = (async () => {
-    if (targetSummary.length > 0) {
-      const tvRatingsBySymbol = await prewarmTradingViewRatings(targetSummary, {
+  if (targetSummary.length > 0) {
+    const summaryTask = (async () => {
+      tvRatingsBySymbol = await prewarmTradingViewRatings(targetSummary, {
         timeoutMs: TV_SUMMARY_WAIT_MS,
         ignoreUnavailableCache: true,
-        retryMissing: true,
+        retryMissing: false,
         priority: true
       });
       const enrichedSummary = attachTvRatingsToRoots(
@@ -3196,64 +2968,37 @@ async function sendSummaryWithTvAndDispatch(
           priority: false
         });
       }
-    } else {
-      await sendRootSummary([], scanType, {
+    })();
+
+    await Promise.all([summaryTask, dispatchTask]);
+  } else {
+    await Promise.all([
+      sendRootSummary([], scanType, {
         scanStartedAt,
         alreadyFilteredUnseen: scanType !== 'startup'
-      });
-      void prewarmTradingViewRatings(roots, {
-        timeoutMs: TV_PREWARM_WAIT_MS,
-        retryMissing: false
-      });
-    }
-  })();
-
-  await Promise.all([summaryPromise, dispatchPromise]);
+      }),
+      dispatchTask
+    ]);
+  }
 }
 
 async function runInitialScan(symbolList) {
   return runExclusiveBatchScan(async () => {
     const scanStartedAt = Date.now();
-    const staleDailySymbols = new Set();
-    let roots = await collectCurrentRoots(symbolList, {
+    const dispatcher = createStreamingRootDispatcher();
+    const dispatchedSymbols = new Set();
+
+    const roots = await collectCurrentRoots(symbolList, {
       requireCurrentDayCandle: true,
-      onStaleDaily: (symbol) => staleDailySymbols.add(symbol)
-    });
-
-    if (staleDailySymbols.size > 0) {
-      console.warn(
-        `[strategyEngine] Startup scan retrying ${staleDailySymbols.size} symbol(s) awaiting/missing current 1D candle.`
-      );
-      await delay(DAILY_OPEN_RETRY_DELAY_MS);
-      for (const sym of staleDailySymbols) {
-        dailyRefreshCooldownBySymbol.delete(sym);
-      }
-
-      const stillStaleSymbols = new Set();
-      const retryRoots = await collectCurrentRoots([...staleDailySymbols], {
-        requireCurrentDayCandle: true,
-        onStaleDaily: (symbol) => stillStaleSymbols.add(symbol)
-      });
-
-      if (retryRoots.length > 0) {
-        const mergedBySymbol = new Map(
-          roots.map((item) => [item.symbol, item])
-        );
-        for (const item of retryRoots) {
-          mergedBySymbol.set(item.symbol, item);
+      onRootFound: (rootItem) => {
+        const cleanSymbol = String(rootItem?.symbol || '').trim().toUpperCase();
+        if (!cleanSymbol || dispatchedSymbols.has(cleanSymbol)) {
+          return;
         }
-        roots = [...mergedBySymbol.values()];
+        dispatchedSymbols.add(cleanSymbol);
+        dispatcher.enqueue(rootItem);
       }
-
-      if (stillStaleSymbols.size > 0) {
-        const sample = [...stillStaleSymbols].slice(0, 25).join(', ');
-        const suffix =
-          stillStaleSymbols.size > 25 ? ', ...' : '';
-        console.warn(
-          `[strategyEngine] Startup retry finished with ${stillStaleSymbols.size} symbol(s) still missing current 1D candle: ${sample}${suffix}`
-        );
-      }
-    }
+    });
 
     const summary = currentCriteriaRoots(roots);
 
@@ -3265,7 +3010,9 @@ async function runInitialScan(symbolList) {
     }
 
     await sendSummaryWithTvAndDispatch(roots, summary, 'startup', {
-      scanStartedAt
+      scanStartedAt,
+      dispatchedSymbols,
+      waitForDispatched: () => dispatcher.waitAll()
     });
   });
 }
@@ -3291,10 +3038,24 @@ async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
       pendingLiveRoots.clear();
       dailyRefreshCooldownBySymbol.clear();
 
+      const dispatcher = createStreamingRootDispatcher();
+      const dispatchedSymbols = new Set();
       const staleDailySymbols = new Set();
       const roots = await collectCurrentRoots([...symbols], {
         requireCurrentDayCandle: true,
-        onStaleDaily: (symbol) => staleDailySymbols.add(symbol)
+        onStaleDaily: (symbol) => staleDailySymbols.add(symbol),
+        onRootFound: (rootItem) => {
+          const cleanSymbol = String(rootItem?.symbol || '').trim().toUpperCase();
+          if (
+            !cleanSymbol ||
+            Number(rootItem?.dailyCandleTime || 0) < scanDailyOpenTime ||
+            dispatchedSymbols.has(cleanSymbol)
+          ) {
+            return;
+          }
+          dispatchedSymbols.add(cleanSymbol);
+          dispatcher.enqueue(rootItem);
+        }
       });
 
       const freshRoots = roots.filter(
@@ -3310,7 +3071,9 @@ async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
       }
 
       await sendSummaryWithTvAndDispatch(freshRoots, summary, 'daily-open', {
-        scanStartedAt
+        scanStartedAt,
+        dispatchedSymbols,
+        waitForDispatched: () => dispatcher.waitAll()
       });
 
       console.log(
@@ -3327,10 +3090,24 @@ async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
           dailyRefreshCooldownBySymbol.delete(sym);
         }
 
+        const retryDispatcher = createStreamingRootDispatcher();
+        const retryDispatchedSymbols = new Set();
         const stillStaleSymbols = new Set();
         const retryRoots = await collectCurrentRoots([...staleDailySymbols], {
           requireCurrentDayCandle: true,
-          onStaleDaily: (symbol) => stillStaleSymbols.add(symbol)
+          onStaleDaily: (symbol) => stillStaleSymbols.add(symbol),
+          onRootFound: (rootItem) => {
+            const cleanSymbol = String(rootItem?.symbol || '').trim().toUpperCase();
+            if (
+              !cleanSymbol ||
+              Number(rootItem?.dailyCandleTime || 0) < scanDailyOpenTime ||
+              retryDispatchedSymbols.has(cleanSymbol)
+            ) {
+              return;
+            }
+            retryDispatchedSymbols.add(cleanSymbol);
+            retryDispatcher.enqueue(rootItem);
+          }
         });
 
         const freshRetryRoots = retryRoots.filter(
@@ -3343,8 +3120,14 @@ async function runDailyOpenBoundaryScan({ scheduledBoundaryMs = null } = {}) {
             freshRetryRoots,
             retrySummary,
             'daily-open',
-            { scanStartedAt }
+            {
+              scanStartedAt,
+              dispatchedSymbols: retryDispatchedSymbols,
+              waitForDispatched: () => retryDispatcher.waitAll()
+            }
           );
+        } else {
+          await retryDispatcher.waitAll();
         }
 
         if (stillStaleSymbols.size > 0) {
@@ -3383,14 +3166,6 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
     return;
   }
 
-  // At round o'clock, prioritize MTF scan + 1D open scan ahead of boundary scan.
-  if (mtf5mScanRunning && slotMs % BYBIT_TF_MS['60'] === 0) {
-    const yieldDeadline = Date.now() + 5000;
-    while (mtf5mScanRunning && Date.now() < yieldDeadline) {
-      await delay(100);
-    }
-  }
-
   boundaryScanRunning = true;
 
   try {
@@ -3400,8 +3175,19 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
       marketDataCache.clear();
       pendingLiveRoots.clear();
 
+      const dispatcher = createStreamingRootDispatcher();
+      const dispatchedSymbols = new Set();
+
       const roots = await collectCurrentRoots([...symbols], {
-        requireCurrentDayCandle: true
+        requireCurrentDayCandle: true,
+        onRootFound: (rootItem) => {
+          const cleanSymbol = String(rootItem?.symbol || '').trim().toUpperCase();
+          if (!cleanSymbol || dispatchedSymbols.has(cleanSymbol)) {
+            return;
+          }
+          dispatchedSymbols.add(cleanSymbol);
+          dispatcher.enqueue(rootItem);
+        }
       });
 
       const summary = currentCriteriaRoots(roots);
@@ -3414,7 +3200,9 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
       }
 
       await sendSummaryWithTvAndDispatch(roots, summary, 'boundary', {
-        scanStartedAt
+        scanStartedAt,
+        dispatchedSymbols,
+        waitForDispatched: () => dispatcher.waitAll()
       });
 
       console.log(
@@ -3430,9 +3218,14 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
 }
 
 async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
-  // Always allow MTF alignment scan to run in parallel with boundary and
-  // daily-open scans (evaluatingSymbols prevents double-evaluating the same symbol).
-  if (!startupReady || mtf5mScanRunning) {
+  // Skip when startup isn't ready or when a boundary/daily-open scan is active
+  // to avoid overlapping evaluations and duplicate REST/TradingView traffic.
+  if (
+    !startupReady ||
+    mtf5mScanRunning ||
+    dailyOpenScanRunning ||
+    boundaryScanRunning
+  ) {
     return;
   }
 
@@ -3442,13 +3235,44 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
       ? Number(scheduledSlotMs)
       : Date.now();
 
+  if (isTimestampOnDailyOpenSlot(slotMs)) {
+    return;
+  }
+
   const currentBucket = getCurrentMtfScanBucket(slotMs);
-  const activeEntries = [...activeRoots.entries()].filter(([symbol]) => {
-    if (evaluatingSymbols.has(symbol)) {
-      return false;
+  const activeEntries = [];
+  const deferredBusyEntries = [];
+
+  for (const [symbol, entry] of activeRoots.entries()) {
+    if (lastEvaluatedMtfBucketBySymbol.get(symbol) === currentBucket) {
+      continue;
     }
-    return lastEvaluatedMtfBucketBySymbol.get(symbol) !== currentBucket;
-  });
+    if (evaluatingSymbols.has(symbol)) {
+      deferredBusyEntries.push([symbol, entry]);
+    } else {
+      activeEntries.push([symbol, entry]);
+    }
+  }
+
+  for (const [symbol, entry] of deferredBusyEntries) {
+    scheduleSymbolEvaluation(symbol, {
+      immediate: true,
+      delayOverrideMs: 0,
+      discoveredRoot: entry?.root
+        ? {
+            symbol,
+            dailyCandleTime: entry.dailyCandleTime,
+            reason: entry.root.reason,
+            root: entry.root,
+            currentCriteriaMatched: false,
+            newlyDiscovered: false
+          }
+        : null,
+      skipFreshBucketGraceMs: 0,
+      mtfMaxAttempts: 2,
+      forceRecheck: true
+    });
+  }
 
   if (activeEntries.length === 0) {
     return;
@@ -3473,7 +3297,7 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
       activeEntries,
       concurrency,
       async ([symbol, entry]) => {
-        if (evaluatingSymbols.has(symbol)) {
+        if (dailyOpenScanRunning || boundaryScanRunning) {
           return;
         }
         try {
@@ -3962,14 +3786,6 @@ async function bootstrapStrategy() {
   bybitWs.connect();
   bybitWs.subscribe(symbolList, TIMEFRAMES);
 
-  mainnetStartDailyOpenTime = getCurrentDailyOpenTime(Date.now());
-  mainnetGateOpenedLogged = false;
-  if (isMainnetExecution() && isOpenTradesEnabled() && hasLiveAccountConfig()) {
-    console.log(
-      `[strategyEngine] Mainnet live-entry gate active: waiting until next 1D candle open (${new Date(mainnetStartDailyOpenTime + BYBIT_TF_MS.D).toISOString()}) before opening new trades.`
-    );
-  }
-
   seedingHistory = true;
 
   try {
@@ -4038,4 +3854,4 @@ module.exports = {
   runDailyOpenBoundaryScan,
   runMtf5mAlignmentScan,
   runCloseLeastProfitableBeforeBoundary
-};
+}
