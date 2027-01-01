@@ -775,7 +775,11 @@ async function sendTelegramBlock(text, dedupeKey) {
 
 async function getMarketDataCached(
   symbol,
-  { maxAgeMs = MARKET_DATA_CACHE_TTL_MS, forceRefresh = false } = {}
+  {
+    maxAgeMs = MARKET_DATA_CACHE_TTL_MS,
+    forceRefresh = false,
+    priority = false
+  } = {}
 ) {
   const cached = marketDataCache.get(symbol);
 
@@ -787,7 +791,7 @@ async function getMarketDataCached(
     return cached.data;
   }
 
-  const data = await buildMarketData(symbol);
+  const data = await buildMarketData(symbol, { priority });
 
   marketDataCache.set(symbol, {
     cachedAt: Date.now(),
@@ -820,13 +824,13 @@ async function fetchKlinesWithRetry(
   timeframe,
   limit,
   maxAttempts = 3,
-  { requireNonEmpty = false } = {}
+  { requireNonEmpty = false, priority = false } = {}
 ) {
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      const candles = await fetchKlines(symbol, timeframe, limit);
+      const candles = await fetchKlines(symbol, timeframe, limit, { priority });
       const list = Array.isArray(candles) ? candles : [];
 
       if (requireNonEmpty && list.length === 0 && attempt < maxAttempts) {
@@ -868,7 +872,8 @@ async function ensureFreshDailyCandles(
   {
     requireCurrentDayCandle = true,
     bypassCooldown = false,
-    maxAttempts = 1
+    maxAttempts = 1,
+    priority = false
   } = {}
 ) {
   const currentDailyOpenTime = getCurrentDailyOpenTime();
@@ -905,7 +910,7 @@ async function ensureFreshDailyCandles(
       'D',
       limit,
       maxAttempts,
-      { requireNonEmpty: true }
+      { requireNonEmpty: true, priority }
     );
 
     if (fallbackDaily.length > 0) {
@@ -934,7 +939,7 @@ async function ensureFreshDailyCandles(
 async function ensureFreshMtfCandles(
   symbol,
   mtfCandles,
-  { skipFreshBucketGraceMs = 0, maxAttempts = 1 } = {}
+  { skipFreshBucketGraceMs = 0, maxAttempts = 1, priority = false } = {}
 ) {
   const nowMs = Date.now();
   const refreshed = { ...mtfCandles };
@@ -992,7 +997,7 @@ async function ensureFreshMtfCandles(
             timeframe,
             limit,
             maxAttempts,
-            { requireNonEmpty: maxAttempts > 1 }
+            { requireNonEmpty: maxAttempts > 1, priority }
           );
 
           if (Array.isArray(fresh) && fresh.length > 0) {
@@ -1679,11 +1684,12 @@ async function evaluateSymbol(
   try {
     let [dailyCandles, marketData] = await Promise.all([
       getCandles(symbol, 'D'),
-      getMarketDataSafe(symbol)
+      getMarketDataSafe(symbol, { priority: true })
     ]);
 
     dailyCandles = await ensureFreshDailyCandles(symbol, dailyCandles, {
-      requireCurrentDayCandle: true
+      requireCurrentDayCandle: true,
+      priority: true
     });
 
     if (!Array.isArray(dailyCandles) || dailyCandles.length < 8) {
@@ -1761,16 +1767,27 @@ async function evaluateSymbol(
     const mtfCandles = await ensureFreshMtfCandles(
       symbol,
       await getMtfCandlesParallel(symbol),
-      { skipFreshBucketGraceMs, maxAttempts: mtfMaxAttempts }
+      { skipFreshBucketGraceMs, maxAttempts: mtfMaxAttempts, priority: true }
     );
 
     const evalMarketData = await getMarketDataSafe(symbol, {
-      maxAgeMs: MARKET_DATA_CACHE_TTL_MS
+      maxAgeMs: MARKET_DATA_CACHE_TTL_MS,
+      priority: true
     });
     const effectiveMarketData =
       evalMarketData && Number(evalMarketData.lastPrice || 0) > 0
         ? evalMarketData
         : marketData;
+
+    const cachedTvRating =
+      prewarmedTvRating?.available === true &&
+      Number.isFinite(Number(prewarmedTvRating.score))
+        ? prewarmedTvRating
+        : typeof getCachedTradingViewRatings === 'function'
+          ? getCachedTradingViewRatings([symbol], { allowStale: false }).get(
+              String(symbol || '').trim().toUpperCase()
+            ) || null
+          : null;
 
     let signal = null;
 
@@ -1786,6 +1803,8 @@ async function evaluateSymbol(
           monitorActiveRoot: true,
           activeRootDailyCandleTime: candidateRoot.dailyCandleTime,
           activeRootReason: candidateRoot.root.reason,
+          prewarmedTvRating: cachedTvRating,
+          tvMaxWaitMs: Math.min(TV_PREWARM_WAIT_MS, 2500),
           tfArrivalSeq: {
             ...(lastKlineOpenSeqBySymbol.get(symbol) || {})
           }
@@ -1823,7 +1842,14 @@ async function evaluateSymbol(
     if (skipFreshBucketGraceMs === 0) {
       lastEvaluatedMtfBucketBySymbol.set(symbol, getCurrentMtfScanBucket());
     }
-    await recordSignal(signal);
+
+    // Persist signal in parallel so DB latency never stalls MTF alerts or entries.
+    const recordPromise = recordSignal(signal).catch((error) => {
+      console.error(
+        `[strategyEngine] Failed to record signal for ${symbol}:`,
+        error.message
+      );
+    });
 
     if (sendAlerts) {
       if (
@@ -1835,15 +1861,25 @@ async function evaluateSymbol(
         queueLiveRootSummary(candidateRoot.root);
       }
 
-      let tradeMarketData = effectiveMarketData;
+      const alertPromise = maybeSendAlignmentAlert(
+        signal,
+        effectiveMarketData,
+        rootDiscovered
+      );
 
-      if (shouldQueueTrades()) {
+      const tradePromise = (async () => {
+        if (!shouldQueueTrades()) {
+          return;
+        }
+
+        let tradeMarketData = effectiveMarketData;
         if (
           signal.decision === 'accept' ||
           signal.mtfAligned === true
         ) {
           const freshTradeMarket = await getMarketDataSafe(symbol, {
-            maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS
+            maxAgeMs: LIVE_TRADE_MARKET_FRESHNESS_MS,
+            priority: true
           });
 
           if (
@@ -1857,13 +1893,11 @@ async function evaluateSymbol(
         const isFreshTrigger =
           rootDiscovered === true || signal.mtfAlignmentFlip === true;
         queueTradeCandidate(signal, tradeMarketData, { isFreshTrigger });
-      }
+      })();
 
-      await maybeSendAlignmentAlert(
-        signal,
-        tradeMarketData,
-        rootDiscovered
-      );
+      await Promise.all([recordPromise, alertPromise, tradePromise]);
+    } else {
+      await recordPromise;
     }
 
     return {
@@ -3172,7 +3206,6 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
     await runExclusiveBatchScan(async () => {
       const scanStartedAt = slotMs;
       const runStartWall = Date.now();
-      marketDataCache.clear();
       pendingLiveRoots.clear();
 
       const dispatcher = createStreamingRootDispatcher();
@@ -3218,13 +3251,12 @@ async function runBoundaryScan({ scheduledBoundaryMs = null } = {}) {
 }
 
 async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
-  // Skip when startup isn't ready or when a boundary/daily-open scan is active
-  // to avoid overlapping evaluations and duplicate REST/TradingView traffic.
+  // Skip only when startup isn't ready or when a daily-open rollover scan is active.
+  // Allow active-root 5m checks to run alongside boundary scans using priority REST.
   if (
     !startupReady ||
     mtf5mScanRunning ||
-    dailyOpenScanRunning ||
-    boundaryScanRunning
+    dailyOpenScanRunning
   ) {
     return;
   }
@@ -3268,7 +3300,7 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
             newlyDiscovered: false
           }
         : null,
-      skipFreshBucketGraceMs: 0,
+      skipFreshBucketGraceMs: LIVE_MTF_FRESH_GRACE_MS,
       mtfMaxAttempts: 2,
       forceRecheck: true
     });
@@ -3297,7 +3329,7 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
       activeEntries,
       concurrency,
       async ([symbol, entry]) => {
-        if (dailyOpenScanRunning || boundaryScanRunning) {
+        if (dailyOpenScanRunning) {
           return;
         }
         try {
@@ -3312,9 +3344,10 @@ async function runMtf5mAlignmentScan({ scheduledSlotMs = null } = {}) {
                   newlyDiscovered: false
                 }
               : null,
-            skipFreshBucketGraceMs: 0,
+            skipFreshBucketGraceMs: LIVE_MTF_FRESH_GRACE_MS,
             mtfMaxAttempts: 2
           });
+          lastEvaluatedMtfBucketBySymbol.set(symbol, currentBucket);
         } catch (error) {
           console.error(
             `[strategyEngine] 5m MTF alignment check failed for ${symbol}:`,
