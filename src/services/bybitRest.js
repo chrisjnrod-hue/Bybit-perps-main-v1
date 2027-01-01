@@ -423,7 +423,7 @@ async function fetchTicker(symbol, options = {}) {
   return list[0] || null;
 }
 
-async function fetchOrderBook(symbol, limit = 25) {
+async function fetchOrderBook(symbol, limit = 25, options = {}) {
   const enforcedLimit = Math.min(50, Math.max(1, Number(limit)));
 
   const res = await safeBybitRequest(
@@ -435,7 +435,8 @@ async function fetchOrderBook(symbol, limit = 25) {
           limit: String(enforcedLimit)
         }
       }),
-    `fetchOrderBook:${symbol}`
+    `fetchOrderBook:${symbol}`,
+    { priority: options?.priority === true }
   );
 
   if (!res) return { bids: [], asks: [] };
