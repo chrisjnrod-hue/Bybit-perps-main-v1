@@ -43,20 +43,6 @@ function getAdxTriggerTf() {
   );
 }
 
-function isRequireFreshFlipForFirstEntry() {
-  const raw =
-    config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY !== undefined
-      ? config.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY
-      : process.env.REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY;
-  if (raw === undefined || raw === null || String(raw).trim() === '') {
-    return true;
-  }
-  if (typeof raw === 'boolean') return raw;
-  return !['0', 'false', 'no', 'off'].includes(
-    String(raw).trim().toLowerCase()
-  );
-}
-
 const HOUR_MS = 60 * 60 * 1000;
 const OI_OPENING_GRACE_MS = 5 * 60 * 1000;
 
@@ -804,9 +790,20 @@ function normalizeTvRating(raw) {
 
 async function getTvRatingSafe(
   symbol,
-  dailyCandleTime = null
+  dailyCandleTime = null,
+  options = {}
 ) {
   const now = Date.now();
+  const prewarmed = normalizeTvRating(options?.prewarmedTvRating);
+  if (prewarmed) {
+    tvRatingCacheBySymbol.set(symbol, {
+      dailyCandleTime,
+      rating: prewarmed,
+      fetchedAt: now
+    });
+    return prewarmed;
+  }
+
   const cached =
     tvRatingCacheBySymbol.get(symbol);
 
@@ -821,21 +818,49 @@ async function getTvRatingSafe(
     return cached.rating;
   }
 
+  const maxWaitMs = Number(options?.maxWaitMs || 0);
+  let timer = null;
+
   try {
-    const raw =
-      await getTradingViewRating(symbol);
+    const fetchPromise = Promise.resolve()
+      .then(() => getTradingViewRating(symbol))
+      .then((raw) => normalizeTvRating(raw));
 
     const valid =
-      normalizeTvRating(raw);
+      maxWaitMs > 0
+        ? await Promise.race([
+            fetchPromise,
+            new Promise((resolve) => {
+              timer = setTimeout(() => resolve(undefined), maxWaitMs);
+              timer.unref?.();
+            })
+          ])
+        : await fetchPromise;
 
     if (valid) {
       tvRatingCacheBySymbol.set(symbol, {
         dailyCandleTime,
         rating: valid,
-        fetchedAt: now
+        fetchedAt: Date.now()
       });
 
       return valid;
+    }
+
+    if (valid === undefined) {
+      // Timed out waiting on TradingView queue; keep cached rating if present
+      // and let the background request finish warming the cache.
+      fetchPromise
+        .then((lateValid) => {
+          if (lateValid) {
+            tvRatingCacheBySymbol.set(symbol, {
+              dailyCandleTime,
+              rating: lateValid,
+              fetchedAt: Date.now()
+            });
+          }
+        })
+        .catch(() => {});
     }
 
     if (cached?.rating) {
@@ -863,6 +888,10 @@ async function getTvRatingSafe(
       percent: null,
       label: 'N/A'
     };
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
   }
 }
 
@@ -1034,7 +1063,10 @@ async function evaluateSignal(
 
   const [liquidity, tvRating, previousState, openInterest] = await Promise.all([
     evaluateLiquiditySafe(symbol, currentPrice, ticker),
-    getTvRatingSafe(symbol, dailyCandleTime),
+    getTvRatingSafe(symbol, dailyCandleTime, {
+      prewarmedTvRating: options.prewarmedTvRating || null,
+      maxWaitMs: Number(options.tvMaxWaitMs || 0)
+    }),
     getMtfState(symbol, 'D'),
     mtf.aligned
       ? evaluateOpenInterestSafe(symbol, candlesByTf['60'] || [], currentPrice, {
@@ -1079,8 +1111,7 @@ async function evaluateSignal(
   const sessionTradeCapReached =
     maxTradeOpensPerRootSession > 0 &&
     sessionTradeOpenCount >= maxTradeOpensPerRootSession;
-  const requiresNewMtfFlip =
-    isRequireFreshFlipForFirstEntry() || sessionTradeOpenCount > 0;
+  const requiresNewMtfFlip = sessionTradeOpenCount > 0;
   const blockedAwaitingNewFlip =
     !sessionTradeCapReached && requiresNewMtfFlip && !isNewStrictMtfFlip;
   const tradeBlockReason = sessionTradeCapReached
