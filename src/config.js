@@ -280,24 +280,6 @@ module.exports = {
   // Open Interest 1h Filter (Price increasing + OI increasing = new longs)
   ENABLE_OI_FILTER: envBool('ENABLE_OI_FILTER', false),
 
-  // Entry Lag, Drift & Fresh-Flip Guards
-  MAX_ENTRY_DELAY_SECONDS: Math.max(
-    0,
-    envInt('MAX_ENTRY_DELAY_SECONDS', 60)
-  ),
-  MAX_FLIP_DRIFT_PERCENT: Math.max(
-    0,
-    envFloat('MAX_FLIP_DRIFT_PERCENT', 0.8)
-  ),
-  REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY: envBool(
-    'REQUIRE_FRESH_FLIP_FOR_FIRST_ENTRY',
-    true
-  ),
-  UNCONFIRMED_CANDLE_GRACE_MS: Math.max(
-    0,
-    envInt('UNCONFIRMED_CANDLE_GRACE_MS', 1500)
-  ),
-
   // TradingView Rating Endpoint & Cache
   TRADINGVIEW_RATING_ENABLED: envBool('TRADINGVIEW_RATING_ENABLED', true),
   TRADINGVIEW_RATING_ENDPOINT: envString('TRADINGVIEW_RATING_ENDPOINT', ''),
