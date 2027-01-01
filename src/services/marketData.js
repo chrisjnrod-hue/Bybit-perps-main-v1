@@ -174,10 +174,13 @@ function applyLastGoodFallback(symbol, current) {
   return merged;
 }
 
-async function fetchRestSnapshot(symbol, { includeFunding = true } = {}) {
+async function fetchRestSnapshot(
+  symbol,
+  { includeFunding = true, priority = false } = {}
+) {
   const tasks = [
-    fetchOrderBook(symbol, 25).catch(() => null),
-    fetchTicker(symbol).catch(() => null)
+    fetchOrderBook(symbol, 25, { priority }).catch(() => null),
+    fetchTicker(symbol, { priority }).catch(() => null)
   ];
 
   if (includeFunding) {
@@ -199,7 +202,8 @@ async function fetchRestSnapshot(symbol, { includeFunding = true } = {}) {
   };
 }
 
-async function buildMarketData(symbol) {
+async function buildMarketData(symbol, options = {}) {
+  const priority = options?.priority === true;
   if (config.USE_WS) {
     const wsSnap =
       typeof bybitWs.getMarketSnapshot === 'function'
@@ -217,7 +221,8 @@ async function buildMarketData(symbol) {
           now + REST_FALLBACK_COOLDOWN_MS
         );
         const restSnap = await fetchRestSnapshot(symbol, {
-          includeFunding: false
+          includeFunding: false,
+          priority
         });
         const restCalculated = calculateMarketData(symbol, restSnap);
 
@@ -250,7 +255,10 @@ async function buildMarketData(symbol) {
   }
 
   // REST market-data fallback is used when WS is disabled.
-  const restSnap = await fetchRestSnapshot(symbol, { includeFunding: true });
+  const restSnap = await fetchRestSnapshot(symbol, {
+    includeFunding: true,
+    priority
+  });
   return applyLastGoodFallback(symbol, calculateMarketData(symbol, restSnap));
 }
 
